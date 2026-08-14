@@ -289,10 +289,18 @@ export async function unlinkLine(email: string): Promise<void> {
   });
 }
 
-/** For the scheduler: resolve where (if anywhere) to send an auto-open notification. */
-export async function getNotifyTargets(
-  email: string
-): Promise<{ notify_email: string | null; line_user_id: string | null; resend_api_key: string | null }> {
+/** For the scheduler: resolve where (if anywhere) to send an auto-open notification.
+ * `email_enabled`/`line_enabled` mirror the admin's raw toggle state, separately from
+ * whether that channel actually resolved to something sendable — a caller can tell
+ * "the admin wants this channel" apart from "and it's configured correctly", instead
+ * of both collapsing into the same null (see lib/notify.ts). */
+export async function getNotifyTargets(email: string): Promise<{
+  notify_email: string | null;
+  line_user_id: string | null;
+  resend_api_key: string | null;
+  email_enabled: boolean;
+  line_enabled: boolean;
+}> {
   const key = normalizeEmail(email);
   const entry = await loadEntry(key);
   let resend_api_key: string | null = null;
@@ -307,5 +315,14 @@ export async function getNotifyTargets(
     notify_email: entry?.email_notify && resend_api_key ? (entry.notify_email || key) : null,
     line_user_id: entry?.line_notify ? entry.line_user_id ?? null : null,
     resend_api_key,
+    email_enabled: entry?.email_notify ?? false,
+    line_enabled: entry?.line_notify ?? false,
   };
+}
+
+/** Decrypted LINE userId for this admin, or null if not linked. Used by the
+ * on-demand test-send route (mirrors getResendApiKey). */
+export async function getLineUserId(email: string): Promise<string | null> {
+  const entry = await loadEntry(normalizeEmail(email));
+  return entry?.line_user_id ?? null;
 }

@@ -29,6 +29,8 @@ export default function NotificationsClient() {
   const [generatingCode, setGeneratingCode] = useState(false);
   const [testingEmail, setTestingEmail] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testingLine, setTestingLine] = useState(false);
+  const [lineTestResult, setLineTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [error, setError] = useState("");
   const [showGuide, setShowGuide] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
@@ -154,6 +156,24 @@ export default function NotificationsClient() {
     }
   };
 
+  const sendTestLine = async () => {
+    setTestingLine(true);
+    setLineTestResult(null);
+    try {
+      const res = await fetch("/api/sheets/notification-prefs/test-line", { method: "POST" });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || "failed");
+      setLineTestResult({ ok: true, message: "ส่งข้อความ LINE ทดสอบแล้ว — ลองเช็คแชทกับบอท" });
+    } catch (e) {
+      setLineTestResult({
+        ok: false,
+        message: e instanceof Error && e.message !== "failed" ? e.message : "ส่งข้อความ LINE ทดสอบไม่สำเร็จ",
+      });
+    } finally {
+      setTestingLine(false);
+    }
+  };
+
   const generateCode = async () => {
     setGeneratingCode(true);
     setError("");
@@ -191,11 +211,18 @@ export default function NotificationsClient() {
         รับการแจ้งเตือนพร้อม OTP ทันทีที่ระบบเปิดคาบเรียนอัตโนมัติ
       </p>
 
-      {prefs.last_notify_error && (
-        <div className="rounded-lg px-4 py-3 text-[12px]" style={{ backgroundColor: "#FCEBEB", color: "#A32D2D" }}>
-          การแจ้งเตือนครั้งล่าสุดส่งไม่สำเร็จ
-          {prefs.last_notify_at && ` (${new Date(prefs.last_notify_at).toLocaleString("th-TH", { dateStyle: "short", timeStyle: "short" })})`}
-          : {prefs.last_notify_error}
+      {prefs.last_notify_at && (
+        <div
+          className="rounded-lg px-4 py-3 text-[12px]"
+          style={
+            prefs.last_notify_error
+              ? { backgroundColor: "#FCEBEB", color: "#A32D2D" }
+              : { backgroundColor: "#EAF4E5", color: "#3B6D11" }
+          }
+        >
+          {prefs.last_notify_error
+            ? `การแจ้งเตือนครั้งล่าสุด (${new Date(prefs.last_notify_at).toLocaleString("th-TH", { dateStyle: "short", timeStyle: "short" })}) ส่งไม่สำเร็จ: ${prefs.last_notify_error}`
+            : `การแจ้งเตือนครั้งล่าสุดส่งสำเร็จ เมื่อ ${new Date(prefs.last_notify_at).toLocaleString("th-TH", { dateStyle: "short", timeStyle: "short" })}`}
         </div>
       )}
 
@@ -315,9 +342,19 @@ export default function NotificationsClient() {
               checked={prefs.line_notify}
               onChange={(v) => save({ line_notify: v })}
             />
-            <button onClick={unlinkLine} disabled={saving} className="btn-outline text-[13px]" style={{ minHeight: 36 }}>
-              ยกเลิกการเชื่อมต่อ LINE
-            </button>
+            <div className="flex items-center gap-3 flex-wrap">
+              <button onClick={sendTestLine} disabled={testingLine} className="btn-outline text-[13px]" style={{ minHeight: 36 }}>
+                {testingLine && <Spinner className="h-4 w-4" />} ส่งข้อความ LINE ทดสอบ
+              </button>
+              <button onClick={unlinkLine} disabled={saving} className="btn-outline text-[13px]" style={{ minHeight: 36 }}>
+                ยกเลิกการเชื่อมต่อ LINE
+              </button>
+            </div>
+            {lineTestResult && (
+              <p className="text-[11px]" style={{ color: lineTestResult.ok ? "#3B6D11" : "#A32D2D" }}>
+                {lineTestResult.message}
+              </p>
+            )}
           </>
         ) : (
           <div className="space-y-3">
