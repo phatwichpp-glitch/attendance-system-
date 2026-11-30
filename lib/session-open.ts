@@ -9,7 +9,7 @@ import { Session } from "@/types";
 import { getWeekLabel } from "@/lib/week-utils";
 import { calcPeriodEnd } from "@/lib/period-utils";
 import { getBangkokNow } from "@/lib/schedule-time";
-import { parseGpsMode } from "@/lib/checkin-rules";
+import { courseIndexEntry, parseGpsMode } from "@/lib/checkin-rules";
 import { GpsMode } from "@/types";
 
 export interface OpenSessionInput {
@@ -115,7 +115,6 @@ export async function openSessionForCourse(
     gps_mode: gpsMode,
     otp_enabled: otp_enabled !== false,
   };
-  const courseRef = { course_id, section };
 
   // ── Two check-ins (double period, separate check-ins) ──────────────────────
   if (periodCount >= 2 && check_in_mode === "double") {
@@ -201,7 +200,7 @@ export async function openSessionForCourse(
     // Only register Part 1 in session-store (Part 2 opens later)
     await registerSession(
       part1Data.session_id, spreadsheetId, accessToken, part1Data.otp,
-      is_past_session ? undefined : courseRef
+      is_past_session ? undefined : courseIndexEntry(part1Data)
     );
 
     return { mode: "double", session: part1Data, linked_session: part2Data, spreadsheetId };
@@ -242,7 +241,7 @@ export async function openSessionForCourse(
   // Register in session-store (past sessions are born closed — nothing to check in to)
   await registerSession(
     sessionData.session_id, spreadsheetId, accessToken, sessionData.otp,
-    is_past_session ? undefined : courseRef
+    is_past_session ? undefined : courseIndexEntry(sessionData)
   );
 
   return { mode: "single", session: sessionData, spreadsheetId };

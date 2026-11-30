@@ -2,14 +2,57 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   getSessionById,
   getStudents,
+  getStudentEnrollments,
   getAttendanceForSession,
   addAttendance,
   appendAuditLog,
 } from "@/lib/sheets";
 import { lookupSession, lookupByOTP, lookupByCourse } from "@/lib/session-store";
 import { calculateDistance } from "@/lib/haversine";
-import { namesMatch, resolveGpsMode } from "@/lib/checkin-rules";
+import {
+  CourseIndexEntry,
+  CourseRef,
+  MAX_LINK_COURSES,
+  namesMatch,
+  resolveGpsMode,
+  strictestGpsMode,
+} from "@/lib/checkin-rules";
 import { AttendanceRecord, Session } from "@/types";
+
+/** Course+section pairs a course link carries: `courses: [...]` (combined link),
+ *  or the single `course_id` + `section` form. */
+function parseCoursePairs(body: Record<string, unknown>): CourseRef[] {
+  const raw: unknown[] = Array.isArray(body.courses)
+    ? body.courses
+    : typeof body.course_id === "string"
+    ? [{ course_id: body.course_id, section: body.section }]
+    : [];
+  const pairs: CourseRef[] = [];
+  for (const p of raw) {
+    if (!p || typeof p !== "object") continue;
+    const { course_id, section } = p as Record<string, unknown>;
+    if (typeof course_id !== "string" || !course_id) continue;
+    pairs.push({ course_id, section: typeof section === "string" ? section : "" });
+    if (pairs.length >= MAX_LINK_COURSES) break;
+  }
+  return pairs;
+}
+
+/** Pre-check answer for a course link, built from the course index alone (no
+ *  Sheets read) — merges several open sessions for a combined link. */
+function publicInfoFromIndex(entries: CourseIndexEntry[]) {
+  return {
+    course_id: [...new Set(entries.map((e) => e.course_id))].join(" · "),
+    section: entries.length === 1 ? entries[0].section : "",
+    period: entries[0].period,
+    // Courses sharing a combined link are expected to share rules; if they don't,
+    // the first one decides which fields the form shows and the server still
+    // enforces each session's own rules at submit.
+    otp_enabled: entries[0].otp_enabled,
+    gps_mode: strictestGpsMode(entries.map((e) => e.gps_mode)),
+    closes_at: entries.map((e) => e.closes_at).sort().at(-1),
+  };
+}
 
 // What an unauthenticated caller may learn about a session. The pre-check used to
 // return the whole Session row — harmless while every entry point already carried
@@ -96,12 +139,11 @@ export async function POST(req: NextRequest) {
       accuracy,
       location_jitter_m,
       location_samples,
-      course_id: bodyCourseId,
-      section: bodySection,
       firstname: typedFirstname,
       lastname: typedLastname,
     } = body;
     let session_id: string = body.session_id ?? "";
+    const coursePairs = parseCoursePairs(body);
 
     const rateLimitOk = body.preview
       ? checkPreviewRateLimit(ip)
@@ -114,9 +156,10 @@ export async function POST(req: NextRequest) {
     }
 
     // Resolve spreadsheet + access token.
-    // QR mode:     session_id present  → look up by session_id
-    // Course link: course_id + sid     → whichever session was most recently opened for that course
-    // Manual mode: OTP only            → look up by OTP (OTP index built while session is polled)
+    // QR mode:     session_id present        → look up by session_id
+    // Course link: course pair(s) + sid      → the open session among those courses
+    //                                          (several pairs = combined link; see below)
+    // Manual mode: OTP only                  → look up by OTP (OTP index built while session is polled)
     let spreadsheetId: string = bodySpreadsheetId ?? "";
     let accessToken: string | undefined;
 
@@ -124,19 +167,55 @@ export async function POST(req: NextRequest) {
       const stored = await lookupSession(session_id);
       spreadsheetId = bodySpreadsheetId ?? stored?.spreadsheetId ?? "";
       accessToken = stored?.accessToken;
-    } else if (typeof bodyCourseId === "string" && bodyCourseId && typeof bodySpreadsheetId === "string" && bodySpreadsheetId) {
-      const byCourse = await lookupByCourse(
-        bodySpreadsheetId, bodyCourseId, typeof bodySection === "string" ? bodySection : ""
-      );
-      if (!byCourse) {
+    } else if (coursePairs.length > 0 && typeof bodySpreadsheetId === "string" && bodySpreadsheetId) {
+      // Each hit remembers the course+section it was found under — the index key
+      // itself, so this holds even for old entries that carry no course info.
+      const hits = (await Promise.all(
+        coursePairs.map(async (p) => {
+          const h = await lookupByCourse(bodySpreadsheetId, p.course_id, p.section);
+          return h ? { ...h, ref: p } : null;
+        })
+      )).filter((h): h is NonNullable<typeof h> => !!h);
+      const unique = hits.filter((h, i) => hits.findIndex((x) => x.sessionId === h.sessionId) === i);
+      if (unique.length === 0) {
         return NextResponse.json(
           { error: "not_open", message: "No check-in is open for this course right now" },
           { status: 404 }
         );
       }
-      session_id = byCourse.sessionId;
-      spreadsheetId = byCourse.spreadsheetId;
-      accessToken = byCourse.accessToken;
+      // Drop sessions the index already knows have closed. Entries without index
+      // info (written before it carried any) stay in and are checked below.
+      const nowMs = Date.now();
+      const live = unique.filter((h) => !h.entry || new Date(h.entry.closes_at).getTime() >= nowMs);
+      if (live.length === 0) {
+        return NextResponse.json({ error: "session_expired" }, { status: 400 });
+      }
+
+      // Page-load pre-check answered from the index alone — no Sheets read, which
+      // matters when a whole class opens the link within the same minute.
+      if (!student_id && live.every((h) => h.entry)) {
+        return NextResponse.json({ valid: true, session: publicInfoFromIndex(live.map((h) => h.entry!)) });
+      }
+
+      let chosen = live[0];
+      if (live.length > 1 && student_id) {
+        // Combined link with several classes open at once: pick the session whose
+        // course+section this student is enrolled in (one roster read for all).
+        if (typeof student_id !== "string" || !/^\d{9}$/.test(student_id)) {
+          return NextResponse.json({ error: "not_found" }, { status: 404 });
+        }
+        const enrolled = await getStudentEnrollments(live[0].accessToken, bodySpreadsheetId, student_id);
+        const match = live.find((h) =>
+          enrolled.some((e) => e.course_id === h.ref.course_id && e.section === h.ref.section)
+        );
+        if (!match) {
+          return NextResponse.json({ error: "not_found" }, { status: 404 });
+        }
+        chosen = match;
+      }
+      session_id = chosen.sessionId;
+      spreadsheetId = chosen.spreadsheetId;
+      accessToken = chosen.accessToken;
     } else if (otp) {
       const byOtp = await lookupByOTP(otp);
       if (byOtp) {
@@ -243,6 +322,8 @@ export async function POST(req: NextRequest) {
         original_status: dup.status,
         checked_at: dup.checked_at,
         student: { firstname: student.firstname, lastname: student.lastname },
+        course_id: sessionData.course_id,
+        section: sessionData.section,
         distance_m: dup.distance_m,
         gps_pass: dup.gps_pass,
       });
@@ -344,6 +425,9 @@ export async function POST(req: NextRequest) {
       success: true,
       status,
       student: { firstname: student.firstname, lastname: student.lastname },
+      // Which class this landed in — a combined link covers several.
+      course_id: sessionData.course_id,
+      section: sessionData.section,
       checked_at: checkedAt,
       distance_m,
       gps_pass,

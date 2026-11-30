@@ -10,6 +10,7 @@ import {
   appendAuditLog,
 } from "@/lib/sheets";
 import { registerSession } from "@/lib/session-store";
+import { courseIndexEntry } from "@/lib/checkin-rules";
 
 export async function PATCH(
   req: NextRequest,
@@ -31,9 +32,11 @@ export async function PATCH(
       });
       if (!result) return NextResponse.json({ error: "Session not found" }, { status: 404 });
       // Reopening points the course's stable check-in link back at this session.
-      await registerSession(sessionId, spreadsheetId, session.access_token, result.otp, {
-        course_id: current.course_id, section: current.section,
-      });
+      await registerSession(sessionId, spreadsheetId, session.access_token, result.otp, courseIndexEntry({
+        ...current,
+        opened_at: result.opened_at,
+        otp_expire_min: otp_expire_min ?? current.otp_expire_min,
+      }));
       await appendAuditLog(session.access_token, spreadsheetId, {
         action: "update", entity_type: "session", entity_id: sessionId,
         changed_from: { closed_at: current.closed_at, otp: current.otp },
@@ -56,9 +59,8 @@ export async function PATCH(
       const openedAt = new Date().toISOString();
       const ok = await updateSessionById(session.access_token, spreadsheetId, sessionId, { opened_at: openedAt });
       if (!ok) return NextResponse.json({ error: "Session not found" }, { status: 404 });
-      await registerSession(sessionId, spreadsheetId, session.access_token, current.otp, {
-        course_id: current.course_id, section: current.section,
-      });
+      await registerSession(sessionId, spreadsheetId, session.access_token, current.otp,
+        courseIndexEntry({ ...current, opened_at: openedAt }));
       await appendAuditLog(session.access_token, spreadsheetId, {
         action: "update", entity_type: "session", entity_id: sessionId,
         changed_from: { opened_at: "" }, changed_to: { opened_at: openedAt },

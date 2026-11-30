@@ -32,13 +32,67 @@ export function gpsModeFromCell(cell: string | undefined): GpsMode {
 
 // ─── Course check-in link ─────────────────────────────────────────────────────
 
-/** Stable per-course check-in link — the same URL works for every session of the
- *  course, so a teacher can post it to the class group once and pin it. Resolved
- *  server-side to whichever session is currently open (see lookupByCourse in
- *  lib/session-store.ts). */
-export function courseCheckinPath(spreadsheetId: string, courseId: string, section: string): string {
-  const q = new URLSearchParams({ c: courseId, sec: section, sid: spreadsheetId });
+export interface CourseRef {
+  course_id: string;
+  section: string;
+}
+
+/** Max course+section pairs one combined link may carry (bounds the per-request
+ *  index lookups on the public check-in endpoint). */
+export const MAX_LINK_COURSES = 12;
+
+/** Stable check-in link for one or more course+sections of one admin — the same
+ *  URL works for every session of those courses, so a teacher can post it to the
+ *  class group once and pin it. Several pairs = one link for classes taught
+ *  together (or for all of a teacher's courses): the server picks whichever open
+ *  session the student's ID is enrolled in. Resolved via lookupByCourse in
+ *  lib/session-store.ts. */
+export function combinedCheckinPath(spreadsheetId: string, courses: CourseRef[]): string {
+  const q = new URLSearchParams();
+  for (const c of courses.slice(0, MAX_LINK_COURSES)) {
+    q.append("c", c.course_id);
+    q.append("sec", c.section);
+  }
+  q.append("sid", spreadsheetId);
   return `/check?${q.toString()}`;
+}
+
+export function courseCheckinPath(spreadsheetId: string, courseId: string, section: string): string {
+  return combinedCheckinPath(spreadsheetId, [{ course_id: courseId, section }]);
+}
+
+// What the course index (session-store) remembers about a course's latest opened
+// session — enough for the public link to answer "is check-in open, and how?"
+// without a Sheets read on every page load.
+export interface CourseIndexEntry extends CourseRef {
+  sessionId: string;
+  period: string;
+  closes_at: string;    // ISO — opened_at + otp_expire_min
+  otp_enabled: boolean;
+  gps_mode: GpsMode;
+}
+
+export function courseIndexEntry(
+  s: Pick<Session, "session_id" | "course_id" | "section" | "period" | "opened_at" | "otp_expire_min"
+    | "otp_enabled" | "gps_mode" | "gps_enabled">
+): CourseIndexEntry {
+  return {
+    sessionId: s.session_id,
+    course_id: s.course_id,
+    section: s.section,
+    period: s.period,
+    closes_at: new Date(new Date(s.opened_at).getTime() + s.otp_expire_min * 60_000).toISOString(),
+    otp_enabled: s.otp_enabled !== false,
+    gps_mode: resolveGpsMode(s),
+  };
+}
+
+const GPS_STRICTNESS: Record<GpsMode, number> = { off: 0, record: 1, enforce: 2 };
+
+/** The strictest GPS mode among several sessions — a combined link asks for
+ *  location if any of its open sessions uses it. */
+export function strictestGpsMode(modes: GpsMode[]): GpsMode {
+  return modes.reduce<GpsMode>((a, b) => (GPS_STRICTNESS[b] > GPS_STRICTNESS[a] ? b : a), "off");
 }
 
 // ─── Name matching (no-OTP mode) ──────────────────────────────────────────────

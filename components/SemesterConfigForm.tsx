@@ -4,10 +4,10 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import Toggle from "@/components/Toggle";
-import { DAY_NAMES, GpsMode, TeachingDay } from "@/types";
+import { Course, DAY_NAMES, GpsMode, TeachingDay } from "@/types";
 import { PERIOD_STARTS, addMinutes, nearestPeriod } from "@/lib/period-utils";
 import { countWeeksBetween } from "@/lib/week-utils";
-import { courseCheckinPath } from "@/lib/checkin-rules";
+import { MAX_LINK_COURSES, combinedCheckinPath } from "@/lib/checkin-rules";
 
 const GpsMapPicker = dynamic(() => import("@/app/admin/setup/GpsMapPicker"), {
   ssr: false,
@@ -133,11 +133,37 @@ export default function SemesterConfigForm({
   spreadsheetId,
 }: SemesterConfigFormProps) {
   const [linkCopied, setLinkCopied] = useState(false);
+  // Other courses of this admin that can be folded into one combined link (for
+  // classes taught together). Pure link-building — nothing is saved.
+  const [otherCourses, setOtherCourses] = useState<Course[]>([]);
+  const [combineWith, setCombineWith] = useState<string[]>([]); // "course_id__section" keys
+  const canShowLink = !!(courseId && section && spreadsheetId);
+
+  useEffect(() => {
+    if (!canShowLink) return;
+    fetch("/api/sheets/courses")
+      .then((r) => r.json())
+      .then((d) => setOtherCourses(
+        ((d.courses ?? []) as Course[]).filter((c) => !(c.course_id === courseId && c.section === section))
+      ))
+      .catch(() => {});
+  }, [canShowLink, courseId, section]);
+
+  const linkCourses = [
+    { course_id: courseId ?? "", section: section ?? "" },
+    ...otherCourses
+      .filter((c) => combineWith.includes(`${c.course_id}__${c.section}`))
+      .map((c) => ({ course_id: c.course_id, section: c.section })),
+  ];
   // Only ever rendered client-side (after the page's own data fetch), so reading
   // window here can't cause a hydration mismatch.
-  const courseLink = courseId && section && spreadsheetId && typeof window !== "undefined"
-    ? window.location.origin + courseCheckinPath(spreadsheetId, courseId, section)
+  const courseLink = canShowLink && typeof window !== "undefined"
+    ? window.location.origin + combinedCheckinPath(spreadsheetId!, linkCourses)
     : "";
+  const toggleCombine = (key: string) => setCombineWith((cur) =>
+    cur.includes(key) ? cur.filter((k) => k !== key)
+    : cur.length + 1 < MAX_LINK_COURSES ? [...cur, key] : cur
+  );
   const copyCourseLink = () => {
     if (!courseLink) return;
     navigator.clipboard.writeText(courseLink).then(() => {
@@ -384,6 +410,28 @@ export default function SemesterConfigForm({
               {semester.otp_enabled ? " และยังต้องกรอก OTP เหมือนเดิม" : ""}
               {" "}กด Save ก่อนเพื่อให้ค่าที่เปลี่ยนมีผล
             </p>
+            {otherCourses.length > 0 && (
+              <details open={combineWith.length > 0}>
+                <summary className="text-[12px] cursor-pointer" style={{ color: "#185FA5" }}>
+                  Combine with other courses{combineWith.length > 0 ? ` (${combineWith.length})` : ""} — ลิงก์เดียวสำหรับคาบเรียนรวม
+                </summary>
+                <div className="mt-2 space-y-1.5">
+                  {otherCourses.map((c) => {
+                    const key = `${c.course_id}__${c.section}`;
+                    return (
+                      <label key={key} className="flex items-center gap-2 text-[12px]" style={{ color: "#374151" }}>
+                        <input type="checkbox" checked={combineWith.includes(key)} onChange={() => toggleCombine(key)} />
+                        <span>{c.course_id} Sec {c.section}{c.title ? ` — ${c.title}` : ""}</span>
+                      </label>
+                    );
+                  })}
+                  <p className="text-[11px]" style={{ color: "#5F5E5A" }}>
+                    นักศึกษาของทุกวิชาที่เลือกใช้ลิงก์เดียวกันได้ — ระบบหาให้เองว่ารหัสนั้นอยู่วิชาไหนในคาบที่เปิดอยู่ตอนนั้น
+                    (ติ๊กทุกวิชาของอาจารย์ก็ได้ ให้มีลิงก์เดียวใช้ทั้งเทอม) ควรตั้ง Check-in Rules ของทุกวิชาที่รวมให้เหมือนกัน
+                  </p>
+                </div>
+              </details>
+            )}
           </div>
         )}
 

@@ -590,6 +590,24 @@ export async function getStudents(
     );
 }
 
+/** Every course+section a student ID is enrolled in, from one read of the
+ *  students tab — lets a combined check-in link pick the right open session
+ *  without a roster read per candidate course. */
+export async function getStudentEnrollments(
+  accessToken: string,
+  spreadsheetId: string,
+  studentId: string
+): Promise<{ course_id: string; section: string }[]> {
+  const sheets = getSheetsClient(accessToken);
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: "students!A2:F",
+  });
+  return ((res.data.values ?? []) as string[][])
+    .filter((r) => r[0] === studentId)
+    .map((r) => ({ course_id: r[3] ?? "", section: r[4] ?? "" }));
+}
+
 export async function upsertStudents(
   accessToken: string,
   spreadsheetId: string,

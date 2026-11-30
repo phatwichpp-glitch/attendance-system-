@@ -111,6 +111,8 @@ interface Result {
   duplicate?: boolean;
   flagged?: boolean;
   gps_mode?: GpsMode;
+  course_id?: string;
+  section?: string;
   error?: string;
 }
 
@@ -313,11 +315,16 @@ export default function CheckClient() {
   const sessionId = sp.get("s") ?? "";
   const otp       = sp.get("o") ?? "";
   const sid       = sp.get("sid") ?? "";
-  // Stable per-course link (/check?c=…&sec=…&sid=…) — resolves to whichever
-  // session of that course is open right now; see courseCheckinPath().
-  const courseParam  = sp.get("c") ?? "";
-  const sectionParam = sp.get("sec") ?? "";
-  const isCourseLink = !sessionId && !!courseParam && !!sid;
+  // Stable course link (/check?c=…&sec=…[&c=…&sec=…]&sid=…) — resolves to the open
+  // session among those courses; several pairs = a combined link for classes
+  // taught together. See combinedCheckinPath().
+  const sectionParams = sp.getAll("sec");
+  const coursePairs = sp.getAll("c")
+    .map((c, i) => ({ course_id: c, section: sectionParams[i] ?? "" }))
+    .filter((p) => p.course_id);
+  const pairsKey     = JSON.stringify(coursePairs);
+  const isCombined   = coursePairs.length > 1;
+  const isCourseLink = !sessionId && coursePairs.length > 0 && !!sid;
   const isManual  = !sessionId && !otp && !isCourseLink;
 
   const [state, setState]             = useState<CheckInState>("loading");
@@ -422,7 +429,7 @@ export default function CheckClient() {
 
     let precheck: object;
     if (isCourseLink) {
-      precheck = { course_id: courseParam, section: sectionParam, spreadsheet_id: sid };
+      precheck = { courses: coursePairs, spreadsheet_id: sid };
     } else if (sessionId && otp) {
       precheck = { session_id: sessionId, otp, spreadsheet_id: sid };
     } else {
@@ -475,7 +482,7 @@ export default function CheckClient() {
         const body = isManual
           ? { otp: manualOtp, student_id: studentId, preview: true }
           : isCourseLink
-          ? { course_id: courseParam, section: sectionParam, spreadsheet_id: sid, otp: manualOtp, student_id: studentId, preview: true }
+          ? { courses: coursePairs, spreadsheet_id: sid, otp: manualOtp, student_id: studentId, preview: true }
           : { session_id: sessionId, otp, spreadsheet_id: sid, student_id: studentId, preview: true };
         const res = await fetch("/api/sheets/checkin", {
           method: "POST",
@@ -496,8 +503,8 @@ export default function CheckClient() {
       }
     }, 350);
     return () => { cancelled = true; clearTimeout(t); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- previewKey encodes studentId+manualOtp
-  }, [previewActive, previewKey, isManual, isCourseLink, state, sessionId, otp, sid]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- previewKey encodes studentId+manualOtp, pairsKey the course pairs
+  }, [previewActive, previewKey, isManual, isCourseLink, pairsKey, state, sessionId, otp, sid]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -520,7 +527,7 @@ export default function CheckClient() {
         ? { otp: manualOtp, student_id: studentId, ...device, ...locationSignals }
         : isCourseLink
         ? {
-            course_id: courseParam, section: sectionParam, spreadsheet_id: sid, student_id: studentId,
+            courses: coursePairs, spreadsheet_id: sid, student_id: studentId,
             ...(otpEnabled ? { otp: manualOtp } : { firstname: firstname.trim(), lastname: lastname.trim() }),
             ...device, ...locationSignals,
           }
@@ -807,6 +814,7 @@ export default function CheckClient() {
               <ResultIcon type="check" color="#3B6D11" />
               <p style={rTitle("#3B6D11")}>Checked In ✓</p>
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
+              {isCombined && result?.course_id && <p style={R_DIST}>{result.course_id} · Sec {result.section}</p>}
               {result?.checked_at && <p style={R_TIME}>{fmt(result.checked_at)}</p>}
               {/* Record-only GPS never affects the result — don't surface it to the student. */}
               {result?.gps_mode !== "record" && result?.distance_m !== undefined && (
@@ -826,6 +834,7 @@ export default function CheckClient() {
               <ResultIcon type="clock" color="#854F0B" />
               <p style={rTitle("#854F0B")}>Checked In — Late</p>
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
+              {isCombined && result?.course_id && <p style={R_DIST}>{result.course_id} · Sec {result.section}</p>}
               {result?.checked_at && <p style={R_TIME}>{fmt(result.checked_at)}</p>}
               <p style={{ ...R_SUB, fontSize: 11, color: "#92400E", marginTop: 10 }}>
                 เช็คชื่อหลังเวลาที่กำหนด — ระบบบันทึกสถานะเป็น &quot;สาย&quot;
@@ -904,7 +913,8 @@ export default function CheckClient() {
               <ResultIcon type="user" color="#A32D2D" />
               <p style={rTitle("#A32D2D")}>Student Not Found</p>
               <p style={{ ...R_SUB, color: "#7f1d1d" }}>
-                รหัส <span style={{ fontFamily: "monospace" }}>{studentId}</span> ไม่อยู่ในรายชื่อวิชานี้
+                รหัส <span style={{ fontFamily: "monospace" }}>{studentId}</span>{" "}
+                {isCombined ? "ไม่อยู่ในรายชื่อของวิชาที่กำลังเปิดเช็คชื่ออยู่ตอนนี้" : "ไม่อยู่ในรายชื่อวิชานี้"}
               </p>
               <p style={{ ...R_SUB, color: "#7f1d1d", marginTop: 4 }}>
                 ตรวจสอบรหัสอีกครั้ง หรือติดต่ออาจารย์ผู้สอน
