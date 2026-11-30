@@ -15,6 +15,8 @@ import {
   GenericFileData,
 } from "@/lib/xlsx-parser";
 import { countWeeksBetween } from "@/lib/week-utils";
+import { SetupBundle, parseSetupBundle } from "@/lib/setup-bundle";
+import SetupBundleImport from "./SetupBundleImport";
 import SemesterConfigForm, {
   DEFAULT_SEMESTER_FORM,
   SemesterFormState,
@@ -22,7 +24,8 @@ import SemesterConfigForm, {
   semesterNeedsLocation,
 } from "@/components/SemesterConfigForm";
 
-type WizardStep = "upload" | "mapper" | "preview" | "semester" | "done" | "error";
+// "bundle" = a setup file (.json, lib/setup-bundle.ts) — several courses in one import.
+type WizardStep = "upload" | "mapper" | "preview" | "semester" | "bundle" | "done" | "error";
 
 interface ColMapping {
   studentId: number;
@@ -51,6 +54,7 @@ export default function ImportClient() {
   // teacher re-importing an updated file sees what will change before it's silent.
   const [existingRoster, setExistingRoster] = useState<{ student_id: string }[] | null>(null);
   const [overwriteAck, setOverwriteAck] = useState(false);
+  const [bundle, setBundle] = useState<SetupBundle | null>(null);
 
   // Shared by both entry points — a locally-picked File and a file fetched
   // from Google Drive both end up here as a plain ArrayBuffer + filename.
@@ -97,6 +101,14 @@ export default function ImportClient() {
   const handleFile = useCallback(async (file: File) => {
     setError("");
     try {
+      // A setup file sets up several courses at once — its own review screen.
+      if (file.name.toLowerCase().endsWith(".json")) {
+        const result = parseSetupBundle(await file.text());
+        if (!result.ok) throw new Error(result.error);
+        setBundle(result.bundle);
+        setStep("bundle");
+        return;
+      }
       const buffer = await file.arrayBuffer();
       processBuffer(buffer, file.name);
     } catch (e: unknown) {
@@ -206,6 +218,11 @@ export default function ImportClient() {
     );
   }
 
+  // ── Setup file (several courses in one import) ──
+  if (step === "bundle" && bundle) {
+    return <SetupBundleImport bundle={bundle} onCancel={() => { setBundle(null); setStep("upload"); }} />;
+  }
+
   // ── Error ──
   if (step === "error") {
     return (
@@ -258,13 +275,14 @@ export default function ImportClient() {
         >
           <input
             type="file"
-            accept=".xlsx,.xls,.csv"
+            accept=".xlsx,.xls,.csv,.json"
             className="sr-only"
             onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); }}
           />
           <IconUpload size={40} className="text-gray-300 mb-3" />
           <p className="text-gray-600 font-medium">Drop file here or click to select</p>
           <p className="text-[11px] text-gray-400 mt-1">รองรับ .xlsx, .xls, .csv</p>
+          <p className="text-[11px] text-gray-400">หรือไฟล์ตั้งค่า .json จากผู้ดูแลระบบ — นำเข้าหลายวิชาพร้อมตารางสอนได้ในครั้งเดียว</p>
         </label>
       )}
 
