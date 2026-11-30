@@ -6,6 +6,7 @@ import { IconTablet, IconScreen } from "@/components/icons";
 import { Session, StudentWithAttendance } from "@/types";
 import { getPeriodLabel } from "@/lib/period-utils";
 import { useClock } from "@/lib/hooks/useClock";
+import { courseCheckinPath } from "@/lib/checkin-rules";
 
 type Mode = "projector" | "ipad";
 
@@ -87,7 +88,11 @@ export default function ProjectorClient({ sessionId }: { sessionId: string }) {
       setLoading(false);
 
       const origin = typeof window !== "undefined" ? window.location.origin : "";
-      const checkUrl = `${origin}/check?s=${sessionId}&o=${d.session.otp}&sid=${d.spreadsheetId}`;
+      // No-OTP sessions point at the course's stable link (name + ID entry);
+      // otherwise the QR carries this session's OTP so scanning skips typing it.
+      const checkUrl = d.session.otp_enabled === false
+        ? origin + courseCheckinPath(d.spreadsheetId, d.session.course_id, d.session.section)
+        : `${origin}/check?s=${sessionId}&o=${d.session.otp}&sid=${d.spreadsheetId}`;
 
       const [small, hd] = await Promise.all([
         generateQR(checkUrl, 280),
@@ -137,6 +142,7 @@ export default function ProjectorClient({ sessionId }: { sessionId: string }) {
 
   const { session: s, students } = data;
   const isClosed = !!s.closed_at;
+  const otpOff = s.otp_enabled === false;
 
   // Double period label helpers — uses the session's actual stored start/end
   // time when present (e.g. a makeup class outside the standard period grid).
@@ -191,7 +197,7 @@ export default function ProjectorClient({ sessionId }: { sessionId: string }) {
         className="min-h-screen flex flex-col items-center justify-center gap-4"
         style={{ backgroundColor: "#0a0a0a", color: "white" }}
       >
-        <p className="text-5xl text-gray-500">{isClosed ? "Session Closed" : "OTP Expired"}</p>
+        <p className="text-5xl text-gray-500">{isClosed ? "Session Closed" : otpOff ? "Check-in Closed" : "OTP Expired"}</p>
         <p style={{ color: "#6b7280" }}>{s.course_id} · Section {s.section} · {periodDisplayLabel}{partIndicator}</p>
         <p style={{ fontFamily: "ui-monospace, monospace", fontSize: "2.5rem", fontWeight: 700 }}>
           {present}<span style={{ color: "#6b7280" }}>/{students.length}</span>
@@ -243,23 +249,29 @@ export default function ProjectorClient({ sessionId }: { sessionId: string }) {
             </div>
           )}
 
-          {/* OTP below QR */}
-          <p
-            className="mt-8"
-            style={{
-              fontFamily: "ui-monospace, monospace",
-              fontSize: 28,
-              color: "#6b7280",
-              letterSpacing: "0.2em",
-            }}
-          >
-            {s.otp}
-          </p>
+          {/* OTP below QR (or, without OTP, what to enter instead) */}
+          {otpOff ? (
+            <p className="mt-8" style={{ fontSize: 18, color: "#9ca3af" }}>
+              สแกนแล้วกรอกชื่อ-นามสกุล + รหัสนักศึกษา
+            </p>
+          ) : (
+            <p
+              className="mt-8"
+              style={{
+                fontFamily: "ui-monospace, monospace",
+                fontSize: 28,
+                color: "#6b7280",
+                letterSpacing: "0.2em",
+              }}
+            >
+              {s.otp}
+            </p>
+          )}
 
           {/* Countdown bar */}
           <div className="w-full max-w-[580px] mt-4 space-y-1">
             <div className="flex justify-between" style={{ fontSize: 12, color: "#4b5563" }}>
-              <span>OTP expires in</span>
+              <span>{otpOff ? "Check-in closes in" : "OTP expires in"}</span>
               <span
                 style={{
                   fontFamily: "ui-monospace, monospace",
@@ -318,18 +330,30 @@ export default function ProjectorClient({ sessionId }: { sessionId: string }) {
         <div className="flex items-center gap-20 mb-8">
           {/* OTP + countdown */}
           <div className="text-center space-y-4">
-            <p className="text-gray-500 text-sm uppercase tracking-widest">OTP Code</p>
-            <p
-              style={{
-                fontFamily: "ui-monospace, monospace",
-                fontSize: "4.5rem",
-                fontWeight: 700,
-                letterSpacing: "0.3em",
-                lineHeight: 1,
-              }}
-            >
-              {s.otp}
-            </p>
+            {otpOff ? (
+              <>
+                <p className="text-gray-500 text-sm uppercase tracking-widest">Check-in</p>
+                <p style={{ fontSize: "2.25rem", fontWeight: 700, lineHeight: 1.2 }}>
+                  ไม่ต้องใช้ OTP
+                </p>
+                <p className="text-gray-400 text-base">กรอกชื่อ-นามสกุล + รหัสนักศึกษา</p>
+              </>
+            ) : (
+              <>
+                <p className="text-gray-500 text-sm uppercase tracking-widest">OTP Code</p>
+                <p
+                  style={{
+                    fontFamily: "ui-monospace, monospace",
+                    fontSize: "4.5rem",
+                    fontWeight: 700,
+                    letterSpacing: "0.3em",
+                    lineHeight: 1,
+                  }}
+                >
+                  {s.otp}
+                </p>
+              </>
+            )}
             <div className="space-y-2">
               <p
                 style={{

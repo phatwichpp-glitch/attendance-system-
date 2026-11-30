@@ -18,6 +18,7 @@ import { Session, StudentWithAttendance, DeviceConflict, AttendanceStatus, Atten
 import { getPeriodLabel } from "@/lib/period-utils";
 import { todayLocalISO } from "@/lib/local-date";
 import { useClock } from "@/lib/hooks/useClock";
+import { courseCheckinPath, resolveGpsMode } from "@/lib/checkin-rules";
 
 interface Data {
   session: Session;
@@ -394,11 +395,20 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
     await fetchData();
   };
 
+  // Where students go to check in without a session-specific QR: the generic OTP
+  // entry page, or — for a no-OTP session — the course's stable check-in link.
+  const getStudentLink = (): string => {
+    const origin = window.location.origin;
+    if (data && data.session.otp_enabled === false) {
+      return origin + courseCheckinPath(data.spreadsheetId, data.session.course_id, data.session.section);
+    }
+    return origin + "/check";
+  };
+
   const openManualQR = async () => {
     setShowManualQR(true);
     if (!manualQrDataUrl) {
-      const url     = window.location.origin + "/check";
-      const dataUrl = await QRCode.toDataURL(url, { width: 500, margin: 2 });
+      const dataUrl = await QRCode.toDataURL(getStudentLink(), { width: 500, margin: 2 });
       setManualQrDataUrl(dataUrl);
     }
   };
@@ -411,7 +421,7 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
     a.click();
   };
 
-  const copyCheckUrl = () => { navigator.clipboard.writeText(window.location.origin + "/check"); };
+  const copyCheckUrl = () => { navigator.clipboard.writeText(getStudentLink()).catch(() => {}); };
 
   const openEditPopover = (stu: StudentWithAttendance) => {
     if (!stu.attendance) return;
@@ -552,8 +562,10 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
   const absent   = students.filter((x) => x.attendance?.status === "absent").length;
   const gpsFail  = students.filter((x) => x.attendance?.status === "gps_fail").length;
   const total    = students.length;
-  const checkUrl = `/check?s=${sessionId}&o=${s.otp}&sid=${spreadsheetId}`;
   const pendingStudents = students.filter((x) => !x.attendance);
+  const otpOff      = s.otp_enabled === false;
+  const gpsMode     = resolveGpsMode(s);
+  const reopenLabel = otpOff ? "Reopen Check-in" : "Re-Generate OTP";
 
   // Issue counts for summary bar
   const gpsFailCount       = students.filter((x) => x.attendance?.status === "gps_fail").length;
@@ -579,7 +591,7 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
             <IconScreen size={13} /> Projector View
           </Link>
           <button onClick={openManualQR} className="btn-outline text-[13px] shrink-0 whitespace-nowrap" style={{ minHeight: 34, padding: "7px 12px" }}>
-            <IconQR size={13} /> Manual QR
+            <IconQR size={13} /> {otpOff ? "Check-in Link" : "Manual QR"}
           </button>
           <button
             onClick={() => { setShowManual(true); setManualError(""); }}
@@ -604,7 +616,7 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
           <span className="badge-absent px-3 py-1.5 text-[13px] shrink-0">Closed</span>
           {!s.is_past_session && (
             <button onClick={openReopenSettings} className="btn-outline text-[13px] shrink-0 whitespace-nowrap" style={{ minHeight: 34, padding: "7px 12px" }}>
-              Re-Generate OTP
+              {reopenLabel}
             </button>
           )}
           <div className="flex-1 min-w-[8px]" />
@@ -681,21 +693,34 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
             {!isClosed ? (
               <>
                 <div className="min-w-0">
-                  <p className="text-[10px] font-medium uppercase tracking-wide" style={{ color: "#9ca3af" }}>OTP Code</p>
-                  <p className="text-[26px] font-bold tracking-widest leading-none" style={{ fontFamily: "ui-monospace, monospace", color: "#185FA5", fontVariantNumeric: "tabular-nums" }}>
-                    {s.otp}
-                  </p>
+                  {otpOff ? (
+                    <>
+                      <p className="text-[10px] font-medium uppercase tracking-wide" style={{ color: "#9ca3af" }}>Check-in</p>
+                      <p className="text-[18px] font-bold leading-tight" style={{ color: "#185FA5" }}>No OTP</p>
+                      <button onClick={copyCheckUrl} className="text-[11px] underline" style={{ color: "#185FA5", background: "none", border: "none", padding: 0, cursor: "pointer" }}
+                        title="นักศึกษาเช็คชื่อผ่านลิงก์นี้ด้วยชื่อ-นามสกุล + รหัสนักศึกษา">
+                        Copy course link
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-[10px] font-medium uppercase tracking-wide" style={{ color: "#9ca3af" }}>OTP Code</p>
+                      <p className="text-[26px] font-bold tracking-widest leading-none" style={{ fontFamily: "ui-monospace, monospace", color: "#185FA5", fontVariantNumeric: "tabular-nums" }}>
+                        {s.otp}
+                      </p>
+                    </>
+                  )}
                   {otpSecondsLeft !== null && (
                     <p className="text-[10px] mt-1" style={{ color: otpSecondsLeft < 60 ? "#A32D2D" : "#9ca3af" }}>
-                      Expires in {otpSecondsLeft > 0
+                      {otpOff ? "Closes in" : "Expires in"} {otpSecondsLeft > 0
                         ? `${String(Math.floor(otpSecondsLeft / 60)).padStart(2, "0")}:${String(otpSecondsLeft % 60).padStart(2, "0")}`
                         : "หมดอายุ"}
                     </p>
                   )}
                 </div>
                 <div className="text-right text-[11px] shrink-0" style={{ color: "#6b7280" }}>
-                  <p className="text-[10px] font-medium uppercase tracking-wide" style={{ color: "#9ca3af" }}>Radius</p>
-                  <p>R {s.radius_m}m</p>
+                  <p className="text-[10px] font-medium uppercase tracking-wide" style={{ color: "#9ca3af" }}>GPS</p>
+                  <p>{gpsMode === "off" ? "Off" : `${gpsMode === "record" ? "Record" : "R"} ${s.radius_m}m`}</p>
                   <p>{s.late_enabled === false ? "L Off" : `L >${s.late_after_min}m`}</p>
                 </div>
               </>
@@ -704,7 +729,7 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
                 <span className="badge-absent">Closed</span>
                 {!s.is_past_session && (
                   <button onClick={openReopenSettings} className="btn-outline text-[12px]" style={{ minHeight: 32, padding: "6px 10px" }}>
-                    Re-Generate OTP
+                    {reopenLabel}
                   </button>
                 )}
               </div>
@@ -1041,6 +1066,17 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
                           title={issue === "auto_flag" ? att?.edit_note : undefined}
                         />
                       ))}
+                      {/* Record-only GPS: informational, not an issue — the status already
+                          counts, so there's nothing for the teacher to approve. */}
+                      {gpsMode === "record" && att && !att.gps_pass && (att.status === "present" || att.status === "late") && (
+                        <span
+                          className="text-[12px] px-2 py-1 rounded shrink-0"
+                          style={{ backgroundColor: "#f3f4f6", color: "#6b7280", border: "1px dashed #d1d5db" }}
+                          title="GPS แบบเก็บไว้ดูอย่างเดียว — ไม่มีผลกับสถานะการเข้าเรียน"
+                        >
+                          📍 {att.lat == null ? "No location" : `Out of range ${Math.round(att.distance_m)}m`}
+                        </span>
+                      )}
                       {att?.overridden && (
                         <span className="badge-waiting text-[12px] px-2 py-1 shrink-0" title="Approved by teacher">
                           ✓ Approved{att.edit_note ? ` — ${att.edit_note}` : ""}
@@ -1212,20 +1248,25 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
           onClick={() => setShowManualQR(false)}>
           <div className="card max-w-xs w-full space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
-              <h3 className="font-medium text-gray-900">Manual Check-In QR</h3>
+              <h3 className="font-medium text-gray-900">{otpOff ? "Course Check-in Link" : "Manual Check-In QR"}</h3>
               <button onClick={() => setShowManualQR(false)} className="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
             </div>
             <div className="flex flex-col items-center gap-3">
               {manualQrDataUrl ? (
-                <img src={manualQrDataUrl} alt="Manual check-in QR" width={250} height={250} style={{ imageRendering: "crisp-edges" }} />
+                <img src={manualQrDataUrl} alt="Check-in QR" width={250} height={250} style={{ imageRendering: "crisp-edges" }} />
               ) : (
                 <div className="w-[250px] h-[250px] rounded-lg bg-gray-100 flex items-center justify-center">
                   <Spinner className="h-6 w-6 text-[#185FA5]" />
                 </div>
               )}
-              <p className="text-[11px] text-gray-400 text-center">
-                {typeof window !== "undefined" ? window.location.origin : ""}/check
+              <p className="text-[11px] text-gray-400 text-center break-all">
+                {typeof window !== "undefined" ? getStudentLink() : ""}
               </p>
+              {otpOff && (
+                <p className="text-[11px] text-center" style={{ color: "#5F5E5A" }}>
+                  ลิงก์เดียวใช้ได้ทุกคาบของวิชานี้ — นักศึกษากรอกชื่อ-นามสกุล + รหัสนักศึกษา ไม่ต้องใช้ OTP
+                </p>
+              )}
             </div>
             <div className="flex gap-2">
               <button onClick={copyCheckUrl} className="btn-outline flex-1 text-[13px]">Copy URL</button>
@@ -1285,9 +1326,11 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
         <div className="fixed inset-0 flex items-center justify-center z-50 p-4" style={{ backgroundColor: "rgba(0,0,0,0.5)" }}>
           <div className="card max-w-sm w-full space-y-4" role="dialog" aria-modal="true" aria-labelledby="reopen-title">
             <div>
-              <h3 id="reopen-title" className="font-medium text-gray-900">Re-Generate OTP</h3>
+              <h3 id="reopen-title" className="font-medium text-gray-900">{reopenLabel}</h3>
               <p className="text-[12px] mt-0.5" style={{ color: "#5F5E5A" }}>
-                Generates a new code and restarts the countdown. Adjust the settings below if needed, or leave them as-is.
+                {otpOff
+                  ? "Reopens check-in on the course link and restarts the countdown. Adjust the settings below if needed, or leave them as-is."
+                  : "Generates a new code and restarts the countdown. Adjust the settings below if needed, or leave them as-is."}
               </p>
               {!isToday && (
                 <p className="text-[12px] mt-2 rounded-lg px-3 py-2" style={{ backgroundColor: "#FEF9EC", color: "#854F0B", border: "0.5px solid #EF9F27" }}>
@@ -1298,7 +1341,7 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
             <div className="space-y-4">
               <Slider label="GPS Radius" value={reopenForm.radius_m} min={50} max={500} step={10} unit="m"
                 onChange={(v) => setReopenForm((f) => ({ ...f, radius_m: v }))} />
-              <Slider label="OTP Expires After" value={reopenForm.otp_expire_min} min={1} max={60} step={1} unit="min"
+              <Slider label={otpOff ? "Check-in Window" : "OTP Expires After"} value={reopenForm.otp_expire_min} min={1} max={60} step={1} unit="min"
                 onChange={(v) => setReopenForm((f) => ({ ...f, otp_expire_min: v }))} />
               <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
               <Toggle label="Enable late status" checked={reopenForm.late_enabled}
@@ -1312,7 +1355,7 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
               <button onClick={() => setShowReopenSettings(false)} className="btn-outline flex-1">Cancel</button>
               <button onClick={handleReopen} disabled={reopening} className="btn-primary flex-1 flex items-center justify-center gap-2">
                 {reopening && <Spinner className="h-4 w-4" />}
-                Re-Generate
+                {otpOff ? "Reopen" : "Re-Generate"}
               </button>
             </div>
           </div>

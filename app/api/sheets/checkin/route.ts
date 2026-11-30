@@ -6,9 +6,26 @@ import {
   addAttendance,
   appendAuditLog,
 } from "@/lib/sheets";
-import { lookupSession, lookupByOTP } from "@/lib/session-store";
+import { lookupSession, lookupByOTP, lookupByCourse } from "@/lib/session-store";
 import { calculateDistance } from "@/lib/haversine";
-import { AttendanceRecord } from "@/types";
+import { namesMatch, resolveGpsMode } from "@/lib/checkin-rules";
+import { AttendanceRecord, Session } from "@/types";
+
+// What an unauthenticated caller may learn about a session. The pre-check used to
+// return the whole Session row — harmless while every entry point already carried
+// the OTP, but the course link doesn't, so the row (OTP included) must not leak.
+function publicSessionInfo(s: Session) {
+  return {
+    course_id: s.course_id,
+    section: s.section,
+    period: s.period,
+    start_time: s.start_time,
+    end_time: s.end_time,
+    otp_enabled: s.otp_enabled !== false,
+    gps_mode: resolveGpsMode(s),
+    closes_at: new Date(new Date(s.opened_at).getTime() + s.otp_expire_min * 60_000).toISOString(),
+  };
+}
 
 // GPS heuristic thresholds — advisory only (see step 8b below). Both are weak,
 // false-positive-prone signals; they flag a record for teacher review, they never
@@ -79,6 +96,10 @@ export async function POST(req: NextRequest) {
       accuracy,
       location_jitter_m,
       location_samples,
+      course_id: bodyCourseId,
+      section: bodySection,
+      firstname: typedFirstname,
+      lastname: typedLastname,
     } = body;
     let session_id: string = body.session_id ?? "";
 
@@ -94,7 +115,8 @@ export async function POST(req: NextRequest) {
 
     // Resolve spreadsheet + access token.
     // QR mode:     session_id present  → look up by session_id
-    // Manual mode: session_id absent   → look up by OTP (OTP index built while session is polled)
+    // Course link: course_id + sid     → whichever session was most recently opened for that course
+    // Manual mode: OTP only            → look up by OTP (OTP index built while session is polled)
     let spreadsheetId: string = bodySpreadsheetId ?? "";
     let accessToken: string | undefined;
 
@@ -102,6 +124,19 @@ export async function POST(req: NextRequest) {
       const stored = await lookupSession(session_id);
       spreadsheetId = bodySpreadsheetId ?? stored?.spreadsheetId ?? "";
       accessToken = stored?.accessToken;
+    } else if (typeof bodyCourseId === "string" && bodyCourseId && typeof bodySpreadsheetId === "string" && bodySpreadsheetId) {
+      const byCourse = await lookupByCourse(
+        bodySpreadsheetId, bodyCourseId, typeof bodySection === "string" ? bodySection : ""
+      );
+      if (!byCourse) {
+        return NextResponse.json(
+          { error: "not_open", message: "No check-in is open for this course right now" },
+          { status: 404 }
+        );
+      }
+      session_id = byCourse.sessionId;
+      spreadsheetId = byCourse.spreadsheetId;
+      accessToken = byCourse.accessToken;
     } else if (otp) {
       const byOtp = await lookupByOTP(otp);
       if (byOtp) {
@@ -124,9 +159,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "session_not_found" }, { status: 404 });
     }
 
-    // 2. Check OTP
-    if (otp && sessionData.otp !== otp) {
-      return NextResponse.json({ error: "invalid_otp" }, { status: 400 });
+    // 2. Check OTP. When the session requires one, every real submission (and name
+    // preview) must carry it — only the bare pre-check may omit it, which is how
+    // the course link learns it should show an OTP field. Without OTP, identity is
+    // instead checked by name further down.
+    const otpRequired = sessionData.otp_enabled !== false;
+    if (otpRequired) {
+      if (otp ? sessionData.otp !== otp : !!student_id) {
+        return NextResponse.json({ error: "invalid_otp" }, { status: 400 });
+      }
     }
 
     // 3. Check closed
@@ -142,9 +183,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "session_expired" }, { status: 400 });
     }
 
-    // Pre-check only (no student_id) — QR mode validates the link on page load
+    // Pre-check only (no student_id) — QR mode / course link validate on page load
     if (!student_id) {
-      return NextResponse.json({ valid: true, session: sessionData });
+      return NextResponse.json({ valid: true, session: publicSessionInfo(sessionData) });
     }
 
     // Server-side validate student_id format (9 digits, no injection)
@@ -166,13 +207,29 @@ export async function POST(req: NextRequest) {
 
     // 5b. Preview mode — resolve the name so the student can confirm it's really
     // them *before* submitting (one mistyped digit can check in a classmate).
-    // Passes the same session/OTP gates above but writes nothing.
+    // Passes the same session/OTP gates above but writes nothing. Not available
+    // without an OTP: there the typed name *is* the identity check, and the course
+    // link is public — previewing would hand out the roster one ID at a time.
     if (body.preview) {
+      if (!otpRequired) {
+        return NextResponse.json({ error: "preview_disabled" }, { status: 400 });
+      }
       return NextResponse.json({
         valid: true,
         preview: true,
         student: { firstname: student.firstname, lastname: student.lastname },
       });
+    }
+
+    // 5c. No-OTP mode — the typed first + last name must match this ID's roster
+    // entry (see normalizePersonName for what's forgiven). Checked before the
+    // duplicate lookup so a wrong name can't learn whether/when that ID checked in.
+    if (!otpRequired) {
+      const first = typeof typedFirstname === "string" ? typedFirstname : "";
+      const last = typeof typedLastname === "string" ? typedLastname : "";
+      if (!namesMatch(student, first, last)) {
+        return NextResponse.json({ error: "name_mismatch" }, { status: 400 });
+      }
     }
 
     // 6. Duplicate check
@@ -191,13 +248,18 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 7. Calculate GPS distance — skipped entirely for online sessions, where
-    // there's no physical location to verify against.
+    // 7. Calculate GPS distance. "off" skips it entirely (online class); "record"
+    // measures and stores it for later review but never lets it change the status.
+    // distance_m stays undefined when nothing was measured, so the student isn't
+    // shown a misleading "0 m from class" for a check-in that had no location.
+    const gpsMode = resolveGpsMode(sessionData);
+    const hasCoords = typeof lat === "number" && typeof lng === "number"
+      && Number.isFinite(lat) && Number.isFinite(lng);
     let gps_pass = false;
-    let distance_m = 0;
-    if (sessionData.gps_enabled === false) {
+    let distance_m: number | undefined;
+    if (gpsMode === "off") {
       gps_pass = true;
-    } else if (lat != null && lng != null) {
+    } else if (hasCoords) {
       distance_m = Math.round(
         calculateDistance(lat, lng, sessionData.lat, sessionData.lng)
       );
@@ -207,7 +269,7 @@ export async function POST(req: NextRequest) {
     // 8. Determine status
     const lateThreshold = openedAt + sessionData.late_after_min * 60 * 1000;
     let status: AttendanceRecord["status"];
-    if (!gps_pass) {
+    if (gpsMode === "enforce" && !gps_pass) {
       status = "gps_fail";
     } else if (sessionData.late_enabled !== false && now > lateThreshold) {
       status = "late";
@@ -226,22 +288,22 @@ export async function POST(req: NextRequest) {
       lastname: student.lastname,
       status,
       gps_pass,
-      distance_m,
+      distance_m: distance_m ?? 0,
       checked_at: checkedAt,
       overridden: false,
       overridden_at: "",
       device_fingerprint: device_fingerprint ?? "",
       device_fingerprint_gpu: device_fingerprint_gpu ?? "",
       ip_address: ip !== "unknown" ? ip : "",
-      lat: lat ?? undefined,
-      lng: lng ?? undefined,
+      lat: hasCoords ? lat : undefined,
+      lng: hasCoords ? lng : undefined,
     };
 
     // 9a. GPS anomaly heuristic — advisory only, doesn't touch status/gps_pass.
     // Skipped for online sessions: a home GPS reading (or its absence) says
     // nothing about cheating when there's no classroom to be spoofing.
     const flagNotes: string[] = [];
-    if (sessionData.gps_enabled !== false) {
+    if (gpsMode !== "off") {
       if (typeof accuracy === "number" && accuracy > GPS_ACCURACY_SUSPICIOUS_M) {
         flagNotes.push(`Auto-flagged: GPS accuracy ต่ำผิดปกติ (±${Math.round(accuracy)}m)`);
       } else if (
@@ -285,6 +347,7 @@ export async function POST(req: NextRequest) {
       checked_at: checkedAt,
       distance_m,
       gps_pass,
+      gps_mode: gpsMode,
       flagged: record.flagged ?? false,
     });
   } catch (err) {

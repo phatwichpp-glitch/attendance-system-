@@ -32,6 +32,7 @@ import { getPeriodLabel, addMinutes } from "@/lib/period-utils";
 import { notifyAdminOnOpen } from "@/lib/notify";
 import { recordTick } from "@/lib/scheduler-health";
 import { registerSession } from "@/lib/session-store";
+import { courseCheckinPath } from "@/lib/checkin-rules";
 import { Course, Session, SemesterConfig, AcademicBlackout } from "@/types";
 import Holidays from "date-holidays";
 
@@ -262,7 +263,9 @@ async function processCourseOpen(
       continue;
     }
 
-    if (config.default_lat == null || config.default_lng == null) {
+    // A GPS-off course never measures distance, so it doesn't need a classroom pin.
+    const gpsOff = config.gps_mode === "off";
+    if (!gpsOff && (config.default_lat == null || config.default_lng == null)) {
       console.warn(
         `[scheduler] ${course.course_id}/${course.section} has auto_open_enabled but no default_lat/lng — skipping`
       );
@@ -286,11 +289,14 @@ async function processCourseOpen(
       course_id: course.course_id,
       section: course.section,
       period: td.period,
-      lat: config.default_lat,
-      lng: config.default_lng,
+      lat: config.default_lat ?? 0,
+      lng: config.default_lng ?? 0,
       radius_m: config.default_gps_radius,
       late_after_min: config.default_late_min + leadMin,
       otp_expire_min: config.default_otp_min + leadMin,
+      late_enabled: config.late_enabled !== false,
+      gps_mode: config.gps_mode ?? "enforce",
+      otp_enabled: config.otp_enabled !== false,
       week_number: weekInfo.weekNumber,
       week_label: weekInfo.label,
       date: dateStr,
@@ -305,8 +311,14 @@ async function processCourseOpen(
     try {
       const periodNum = parseInt(td.period, 10);
       const periodLabel = getPeriodLabel(periodNum, td.period_end, td.start_time, td.end_time);
-      const checkUrl = process.env.NEXTAUTH_URL
-        ? `${process.env.NEXTAUTH_URL}/check?session_id=${result.session.session_id}`
+      const otpOff = result.session.otp_enabled === false;
+      const baseUrl = process.env.NEXTAUTH_URL;
+      // No-OTP courses get the stable course link (the one students already have
+      // pinned); OTP courses keep the generic manual-entry page.
+      const checkUrl = baseUrl
+        ? otpOff
+          ? `${baseUrl}${courseCheckinPath(spreadsheetId, course.course_id, course.section)}`
+          : `${baseUrl}/check`
         : undefined;
       // Absolute clock time, not "expires in N minutes" — the message can arrive
       // up to `leadMin` minutes before class starts, so a relative countdown read
@@ -318,7 +330,9 @@ async function processCourseOpen(
       const message = [
         `เปิดคาบเรียนอัตโนมัติแล้ว: ${course.title} (${course.course_id}) Sec.${course.section}`,
         `${periodLabel} · ${dateStr}${leadMin > 0 ? ` (เปิดล่วงหน้า ${leadMin} นาที)` : ""}`,
-        `OTP: ${result.session.otp} (ใช้ได้ถึง ${otpExpiresClock} น.)`,
+        otpOff
+          ? `ไม่ใช้ OTP — นักศึกษาเช็คชื่อด้วยชื่อ-นามสกุล + รหัสนักศึกษา ได้ถึง ${otpExpiresClock} น.`
+          : `OTP: ${result.session.otp} (ใช้ได้ถึง ${otpExpiresClock} น.)`,
         checkUrl ? `ลิงก์เช็คชื่อ: ${checkUrl}` : undefined,
       ].filter(Boolean).join("\n");
 

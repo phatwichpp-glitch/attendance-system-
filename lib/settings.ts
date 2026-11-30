@@ -8,8 +8,11 @@ export function loadSettings(courseId: string): Settings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    const all = JSON.parse(raw) as Record<string, Settings>;
-    return { ...DEFAULT_SETTINGS, ...(all[courseId] ?? {}) };
+    const all = JSON.parse(raw) as Record<string, Partial<Settings>>;
+    const saved = all[courseId] ?? {};
+    // Prefs saved before gps_mode existed only have the old on/off switch.
+    const gps_mode = saved.gps_mode ?? (saved.gps_enabled === false ? "off" : DEFAULT_SETTINGS.gps_mode);
+    return { ...DEFAULT_SETTINGS, ...saved, gps_mode };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }

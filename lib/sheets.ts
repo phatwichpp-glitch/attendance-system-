@@ -10,6 +10,17 @@ import {
 } from "@/types";
 import { generateOTP } from "@/lib/otp";
 import { getRedis } from "@/lib/redis";
+import { gpsModeFromCell, gpsModeToCell, parseGpsMode, resolveGpsMode } from "@/lib/checkin-rules";
+
+// Column headers for semester_config — shared by initializeSpreadsheet and the
+// lazy ensureSemesterConfigSheet so the two can't drift apart.
+const SEMESTER_CONFIG_HEADERS = [
+  "course_id", "section", "semester_start", "total_weeks", "teaching_schedule",
+  "default_gps_radius", "default_otp_min", "default_late_min",
+  "attendance_threshold", "created_at", "updated_at",
+  "auto_open_enabled", "default_lat", "default_lng", "auto_open_lead_min",
+  "otp_enabled", "gps_mode", "late_enabled",
+];
 
 function makeAuth(accessToken: string) {
   const oauth = new google.auth.OAuth2();
@@ -100,13 +111,13 @@ export async function initializeSpreadsheet(
           values: [["student_id", "firstname", "lastname", "course_id", "section", "order_num"]],
         },
         {
-          range: "sessions!A1:Y1",
+          range: "sessions!A1:Z1",
           values: [[
             "session_id", "course_id", "section", "period", "date", "otp",
             "lat", "lng", "radius_m", "late_after_min", "otp_expire_min",
             "opened_at", "closed_at", "week_number", "week_label", "is_past_session",
             "period_count", "period_end", "check_in_mode", "linked_session_id", "part_number",
-            "late_enabled", "start_time", "end_time", "gps_enabled",
+            "late_enabled", "start_time", "end_time", "gps_enabled", "otp_enabled",
           ]],
         },
         {
@@ -120,13 +131,8 @@ export async function initializeSpreadsheet(
           ]],
         },
         {
-          range: "semester_config!A1:O1",
-          values: [[
-            "course_id", "section", "semester_start", "total_weeks", "teaching_schedule",
-            "default_gps_radius", "default_otp_min", "default_late_min",
-            "attendance_threshold", "created_at", "updated_at",
-            "auto_open_enabled", "default_lat", "default_lng", "auto_open_lead_min",
-          ]],
+          range: "semester_config!A1:R1",
+          values: [SEMESTER_CONFIG_HEADERS],
         },
         {
           range: "academic_calendar!A1:E1",
@@ -206,9 +212,9 @@ async function mergeSpreadsheetInto(
   await Promise.all([
     mergeSheetRows(accessToken, targetId, sourceId, "courses", "A2:F", "A:F", (r) => `${r[0]}__${r[2]}`),
     mergeSheetRows(accessToken, targetId, sourceId, "students", "A2:F", "A:F", (r) => `${r[0]}__${r[3]}__${r[4]}`),
-    mergeSheetRows(accessToken, targetId, sourceId, "sessions", "A2:X", "A:X", (r) => r[0]),
+    mergeSheetRows(accessToken, targetId, sourceId, "sessions", "A2:Z", "A:Z", (r) => r[0]),
     mergeSheetRows(accessToken, targetId, sourceId, "attendance", "A2:Z", "A:Z", (r) => r[0]),
-    mergeSheetRows(accessToken, targetId, sourceId, "semester_config", "A2:O", "A:O", (r) => `${r[0]}__${r[1]}`),
+    mergeSheetRows(accessToken, targetId, sourceId, "semester_config", "A2:R", "A:R", (r) => `${r[0]}__${r[1]}`),
     mergeSheetRows(accessToken, targetId, sourceId, "audit_log", "A2:I", "A:I", (r) => r[0]),
     mergeSheetRows(accessToken, targetId, sourceId, "academic_calendar", "A2:E", "A:E", (r) => r[0]),
   ]);
@@ -276,16 +282,9 @@ async function ensureSemesterConfigSheet(
     });
     await sheets.spreadsheets.values.update({
       spreadsheetId,
-      range: "semester_config!A1:O1",
+      range: "semester_config!A1:R1",
       valueInputOption: "RAW",
-      requestBody: {
-        values: [[
-          "course_id", "section", "semester_start", "total_weeks", "teaching_schedule",
-          "default_gps_radius", "default_otp_min", "default_late_min",
-          "attendance_threshold", "created_at", "updated_at",
-          "auto_open_enabled", "default_lat", "default_lng", "auto_open_lead_min",
-        ]],
-      },
+      requestBody: { values: [SEMESTER_CONFIG_HEADERS] },
     });
   }
 }
@@ -300,7 +299,7 @@ export async function getSemesterConfig(
   const sheets = getSheetsClient(accessToken);
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
-    range: "semester_config!A2:O",
+    range: "semester_config!A2:R",
   });
   const rows = res.data.values ?? [];
   const row = section
@@ -322,7 +321,7 @@ export async function getAllSemesterConfigs(
   const sheets = getSheetsClient(accessToken);
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
-    range: "semester_config!A2:O",
+    range: "semester_config!A2:R",
   });
   return (res.data.values ?? []).map(rowToSemesterConfig);
 }
@@ -336,7 +335,7 @@ export async function upsertSemesterConfig(
   const sheets = getSheetsClient(accessToken);
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId,
-    range: "semester_config!A2:O",
+    range: "semester_config!A2:R",
   });
   const rows = res.data.values ?? [];
   const idx = rows.findIndex(
@@ -359,23 +358,36 @@ export async function upsertSemesterConfig(
     config.default_lat ?? "",
     config.default_lng ?? "",
     config.auto_open_lead_min ?? 0,
+    config.otp_enabled === false ? "FALSE" : "TRUE",
+    parseGpsMode(config.gps_mode) ?? "enforce",
+    config.late_enabled === false ? "FALSE" : "TRUE",
   ];
 
   if (idx === -1) {
     await sheets.spreadsheets.values.append({
       spreadsheetId,
-      range: "semester_config!A:O",
+      range: "semester_config!A:R",
       valueInputOption: "RAW",
       requestBody: { values: [row] },
     });
   } else {
     await sheets.spreadsheets.values.update({
       spreadsheetId,
-      range: `semester_config!A${idx + 2}:O${idx + 2}`,
+      range: `semester_config!A${idx + 2}:R${idx + 2}`,
       valueInputOption: "RAW",
       requestBody: { values: [row] },
     });
   }
+
+  // Spreadsheets created before the check-in-rule columns existed have no header
+  // text above P–R — label them so the raw sheet stays readable. Saves are rare,
+  // so one extra write here is cheaper than tracking whether it's needed.
+  await sheets.spreadsheets.values.update({
+    spreadsheetId,
+    range: "semester_config!A1:R1",
+    valueInputOption: "RAW",
+    requestBody: { values: [SEMESTER_CONFIG_HEADERS] },
+  });
 }
 
 function rowToSemesterConfig(r: string[]): SemesterConfig {
@@ -400,6 +412,10 @@ function rowToSemesterConfig(r: string[]): SemesterConfig {
     // "never configured", which should behave exactly like auto-open did before
     // this feature existed (open precisely on time), not silently opt in early.
     auto_open_lead_min: r[14] ? parseInt(r[14], 10) : 0,
+    // Legacy rows (no P–R) read as the original behavior: OTP on, GPS enforced, late on.
+    otp_enabled: r[15] !== "FALSE",
+    gps_mode: parseGpsMode(r[16]) ?? "enforce",
+    late_enabled: r[17] !== "FALSE",
   };
 }
 
@@ -611,7 +627,7 @@ export async function createSession(
   const sheets = getSheetsClient(accessToken);
   await sheets.spreadsheets.values.append({
     spreadsheetId,
-    range: "sessions!A:Y",
+    range: "sessions!A:Z",
     valueInputOption: "RAW",
     requestBody: {
       values: [[
@@ -630,7 +646,8 @@ export async function createSession(
         session.late_enabled === false ? "FALSE" : "TRUE",
         session.start_time ?? "",
         session.end_time ?? "",
-        session.gps_enabled === false ? "FALSE" : "TRUE",
+        gpsModeToCell(resolveGpsMode(session)),
+        session.otp_enabled === false ? "FALSE" : "TRUE",
       ]],
     },
   });
@@ -642,7 +659,7 @@ export async function getAllSessions(
 ): Promise<Session[]> {
   const sheets = getSheetsClient(accessToken);
   const res = await sheets.spreadsheets.values.get({
-    spreadsheetId, range: "sessions!A2:Y",
+    spreadsheetId, range: "sessions!A2:Z",
   });
   return (res.data.values ?? []).map(rowToSession);
 }
@@ -712,6 +729,8 @@ function rowToSession(r: string[]): Session {
     start_time: r[22] || undefined,
     end_time: r[23] || undefined,
     gps_enabled: r[24] !== "FALSE",
+    gps_mode: gpsModeFromCell(r[24]),
+    otp_enabled: r[25] !== "FALSE",
   };
 }
 
@@ -1280,7 +1299,9 @@ export async function deleteCourseById(
   // Attendance must be deleted first (references sessions/students); the rest can run in parallel.
   await deleteMatchingRows(accessToken, spreadsheetId, "attendance!A2:Z", (r) => r[2] === courseId);
   await Promise.all([
-    deleteMatchingRows(accessToken, spreadsheetId, "sessions!A2:X", (r) => r[1] === courseId && r[2] === section),
+    // Full width (through Z) — deleteMatchingRows clears and rewrites the range, so
+    // a narrower range would leave trailing columns behind on the wrong rows.
+    deleteMatchingRows(accessToken, spreadsheetId, "sessions!A2:Z", (r) => r[1] === courseId && r[2] === section),
     deleteMatchingRows(accessToken, spreadsheetId, "students!A2:F", (r) => r[3] === courseId && r[4] === section),
     deleteMatchingRows(accessToken, spreadsheetId, "courses!A2:F", (r) => r[0] === courseId && r[2] === section),
   ]);
@@ -1288,11 +1309,11 @@ export async function deleteCourseById(
   // Semester config
   try {
     const sheets = getSheetsClient(accessToken);
-    const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: "semester_config!A2:O" });
+    const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: "semester_config!A2:R" });
     const rows = (res.data.values ?? []) as string[][];
     const kept = rows.filter((r) => !(r[0] === courseId && r[1] === section));
     if (kept.length < rows.length) {
-      await sheets.spreadsheets.values.clear({ spreadsheetId, range: "semester_config!A2:O" });
+      await sheets.spreadsheets.values.clear({ spreadsheetId, range: "semester_config!A2:R" });
       if (kept.length > 0) {
         await sheets.spreadsheets.values.update({
           spreadsheetId, range: "semester_config!A2", valueInputOption: "RAW",
@@ -1313,18 +1334,18 @@ export async function updateSessionById(
     "week_label" | "date" | "period" | "closed_at" | "week_number" | "opened_at" |
     "period_count" | "period_end" | "check_in_mode" | "linked_session_id" | "part_number" |
     "otp" | "radius_m" | "late_after_min" | "otp_expire_min" | "late_enabled" |
-    "start_time" | "end_time" | "gps_enabled"
+    "start_time" | "end_time" | "gps_enabled" | "gps_mode" | "otp_enabled"
   >>
 ): Promise<boolean> {
   const sheets = getSheetsClient(accessToken);
-  const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: "sessions!A2:Y" });
+  const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: "sessions!A2:Z" });
   const rows = (res.data.values ?? []) as string[][];
   const idx = rows.findIndex((r) => r[0] === sessionId);
   if (idx === -1) return false;
 
-  // Pad row to 25 columns so new fields always have indices
+  // Pad row to 26 columns so new fields always have indices
   const row = [...rows[idx]];
-  while (row.length < 25) row.push("");
+  while (row.length < 26) row.push("");
 
   if (updates.period !== undefined) row[3] = updates.period;
   if (updates.date !== undefined) row[4] = updates.date;
@@ -1344,11 +1365,13 @@ export async function updateSessionById(
   if (updates.late_enabled !== undefined) row[21] = updates.late_enabled ? "TRUE" : "FALSE";
   if (updates.start_time !== undefined) row[22] = updates.start_time ?? "";
   if (updates.end_time !== undefined) row[23] = updates.end_time ?? "";
+  if (updates.gps_mode !== undefined) row[24] = gpsModeToCell(updates.gps_mode);
   if (updates.gps_enabled !== undefined) row[24] = updates.gps_enabled ? "TRUE" : "FALSE";
+  if (updates.otp_enabled !== undefined) row[25] = updates.otp_enabled ? "TRUE" : "FALSE";
 
   await sheets.spreadsheets.values.update({
     spreadsheetId,
-    range: `sessions!A${idx + 2}:Y${idx + 2}`,
+    range: `sessions!A${idx + 2}:Z${idx + 2}`,
     valueInputOption: "RAW",
     requestBody: { values: [row] },
   });
@@ -1361,7 +1384,7 @@ export async function deleteSessionById(
   sessionId: string
 ): Promise<void> {
   await deleteMatchingRows(accessToken, spreadsheetId, "attendance!A2:Z", (r) => r[1] === sessionId);
-  await deleteMatchingRows(accessToken, spreadsheetId, "sessions!A2:X", (r) => r[0] === sessionId);
+  await deleteMatchingRows(accessToken, spreadsheetId, "sessions!A2:Z", (r) => r[0] === sessionId);
 }
 
 export async function reopenSession(

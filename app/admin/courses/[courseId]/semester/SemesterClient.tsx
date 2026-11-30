@@ -8,6 +8,7 @@ import SemesterConfigForm, {
   DEFAULT_SEMESTER_FORM,
   SemesterFormState,
   buildTeachingSchedule,
+  semesterNeedsLocation,
   teachingScheduleToFormFields,
 } from "@/components/SemesterConfigForm";
 import { countWeeksBetween, semesterEndFromWeeks } from "@/lib/week-utils";
@@ -26,6 +27,9 @@ function configToFormState(config: SemesterConfig): SemesterFormState {
     default_lat: config.default_lat,
     default_lng: config.default_lng,
     auto_open_lead_min: config.auto_open_lead_min ?? DEFAULT_SEMESTER_FORM.auto_open_lead_min,
+    otp_enabled: config.otp_enabled !== false,
+    gps_mode: config.gps_mode ?? "enforce",
+    late_enabled: config.late_enabled !== false,
   };
 }
 
@@ -33,6 +37,7 @@ export default function SemesterClient({ courseId, section }: { courseId: string
   const [course, setCourse] = useState<Course | null>(null);
   const [semester, setSemester] = useState<SemesterFormState>({ ...DEFAULT_SEMESTER_FORM });
   const [createdAt, setCreatedAt] = useState("");
+  const [spreadsheetId, setSpreadsheetId] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -52,6 +57,7 @@ export default function SemesterClient({ courseId, section }: { courseId: string
     if (c) {
       const cfgRes = await fetch(`/api/sheets/semester-config/${courseId}?section=${c.section}`);
       const cfgData = await cfgRes.json().catch(() => null);
+      if (cfgData?.spreadsheetId) setSpreadsheetId(cfgData.spreadsheetId);
       if (cfgData?.config) {
         setSemester(configToFormState(cfgData.config));
         setCreatedAt(cfgData.config.created_at ?? "");
@@ -83,6 +89,9 @@ export default function SemesterClient({ courseId, section }: { courseId: string
         default_lat: semester.default_lat,
         default_lng: semester.default_lng,
         auto_open_lead_min: semester.auto_open_lead_min,
+        otp_enabled: semester.otp_enabled,
+        gps_mode: semester.gps_mode,
+        late_enabled: semester.late_enabled,
         created_at: createdAt,
       };
       const res = await fetch("/api/sheets/semester-config", {
@@ -103,7 +112,7 @@ export default function SemesterClient({ courseId, section }: { courseId: string
     <div className="flex justify-center py-20"><Spinner className="h-8 w-8 text-[#185FA5]" /></div>
   );
 
-  const needsLocation = semester.auto_open_enabled && (semester.default_lat == null || semester.default_lng == null);
+  const needsLocation = semesterNeedsLocation(semester);
 
   return (
     <div className="space-y-4">
@@ -122,7 +131,13 @@ export default function SemesterClient({ courseId, section }: { courseId: string
         </h1>
       </div>
 
-      <SemesterConfigForm value={semester} onChange={setSemester} courseId={courseId} section={course?.section} />
+      <SemesterConfigForm
+        value={semester}
+        onChange={setSemester}
+        courseId={courseId}
+        section={course?.section}
+        spreadsheetId={spreadsheetId}
+      />
 
       <BlackoutDatesCard />
 

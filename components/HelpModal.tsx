@@ -117,6 +117,14 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
                 <Li>คำนวณ Week number อัตโนมัติ (W1m, W2t …) ตามสัปดาห์ปฏิทิน จันทร์–อาทิตย์</Li>
               </FeatureGroup>
 
+              <FeatureGroup icon="🧩" title="กติกาการเช็คชื่อต่อวิชา (Check-in Rules)" color="#185FA5">
+                <Li>ตั้งที่การ์ด <strong>Check-in Rules</strong> ใน Semester Settings — มีผลกับทุกคาบของวิชานั้น ทั้งคาบที่เปิดอัตโนมัติ, Quick Open และเป็นค่าเริ่มต้นตอนเปิดคาบเอง</Li>
+                <Li><strong>Require OTP</strong> — ปิดได้: นักศึกษาเปิด<strong>ลิงก์ประจำวิชา</strong> (ลิงก์เดียวใช้ได้ทุกคาบ) แล้วกรอกชื่อ-นามสกุล + รหัสนักศึกษา ซึ่งต้องตรงกับรายชื่อในระบบ ไม่ต้องจด OTP บนกระดานอีก</Li>
+                <Li><strong>GPS Check</strong> 3 แบบ — <em>Enforce</em> (ไม่ผ่าน = GPS Fail แบบเดิม), <em>Record only</em> (เก็บตำแหน่งไว้ดูภายหลัง ไม่มีผลกับสถานะ ไม่มีใครค้างรอ approve), <em>Off</em> (ไม่ขอตำแหน่งเลย)</Li>
+                <Li><strong>Enable late status</strong> — ปิดได้ ทุกคนที่เช็คชื่อทันในเวลาที่เปิดรับนับเป็น Present</Li>
+                <Li>ระยะเวลาเปิดรับเช็คชื่อ (OTP Duration / Check-in Window) ใช้ค่าเดียวกัน — หมดเวลาแล้วระบบปิดคาบและบันทึกคนที่ไม่ได้เช็คชื่อเป็นขาดให้เอง</Li>
+              </FeatureGroup>
+
               <FeatureGroup icon="🔓" title="เปิดคาบเรียน (Open Session)" color="#185FA5">
                 <Li>แถบ &quot;Today&quot; บนหน้า Courses — เห็นทุกคาบของวันนั้นเรียงตามเวลา พร้อมสถานะ (กำลังเปิด / เปิดอัตโนมัติกี่โมง)</Li>
                 <Li>ปุ่ม <strong>Quick Open</strong> — เปิดคาบในคลิกเดียวด้วยค่าจาก Semester Settings + หมุดห้องเรียนที่ปักไว้ ไม่ต้องกรอกฟอร์มหรือรอ GPS (ขึ้นเฉพาะวันที่มีสอนและปักหมุดแล้ว)</Li>
@@ -305,7 +313,7 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
                 <Step n="3">ตรวจสอบ/แก้เวลาเรียนได้ตรง ๆ หรือกดปุ่ม <em>ใช้เวลาปัจจุบัน</em> เพื่อเติมเวลาเดี๋ยวนี้ให้ทันที</Step>
                 <Step n="4">เลือก Single หรือ Double period</Step>
                 <Step n="5">รอ GPS ล็อก — หรือปักหมุดบนแผนที่ถ้า GPS ไม่แม่น</Step>
-                <Step n="6">ปรับ Settings (GPS Radius, OTP duration, late threshold) ถ้าต้องการ — สอนออนไลน์ให้ปิด <strong>Enable GPS check</strong> เพื่อข้ามการตรวจตำแหน่งทั้งหมด นักศึกษาเช็คชื่อผ่านได้จากทุกที่</Step>
+                <Step n="6">ปรับ Settings (Require OTP, GPS Check, GPS Radius, OTP duration, late threshold) ถ้าต้องการ — ค่าเริ่มต้นมาจาก Check-in Rules ของวิชา สอนออนไลน์ให้เลือก <strong>GPS Check: Off</strong> เพื่อข้ามการตรวจตำแหน่งทั้งหมด นักศึกษาเช็คชื่อผ่านได้จากทุกที่</Step>
                 <Step n="7">กด <Chip>Open Session &amp; Generate OTP</Chip></Step>
                 <Note>เวลาที่กรอกจะถูกบันทึกไว้ตามจริงเสมอ (ไม่ถูกปัดเข้าคาบมาตรฐาน) — ค่า Settings จะถูกจำไว้ให้ครั้งหน้าด้วย</Note>
               </Section>
@@ -411,6 +419,14 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
                 <Step n="5">ปฏิทินด้านล่างจะแรเงาช่วงวันเปิด-ปิดภาคเรียนจริง วันหยุดราชการไทย และช่วงไม่เปิดอัตโนมัติที่ตั้งไว้ ให้เห็นพร้อมกัน</Step>
                 <Note>ช่วงไม่เปิดอัตโนมัติมีผลเฉพาะการเปิดคาบ<strong>อัตโนมัติ</strong>เท่านั้น — ถ้าจำเป็นต้องเปิดคาบเองในช่วงนั้น (เช่น สอบซ่อม) ยังกด Open Session ได้ปกติ ลบช่วงวันที่ออกได้ทุกเมื่อที่เมนู Calendar เช่นกัน วันหยุดราชการไม่ต้องเพิ่มเอง ระบบข้ามให้อัตโนมัติอยู่แล้ว หรือจะเพิ่มแบบเร็วๆ จากการ์ด &quot;วันที่ไม่เปิดคาบอัตโนมัติ&quot; ในหน้า Semester Settings ของแต่ละวิชาก็ได้เช่นกัน</Note>
               </Section>
+
+              <Section title="8d. เช็คชื่อแบบไม่ใช้ OTP (ลิงก์ประจำวิชา)" color="#185FA5">
+                <Step n="1">Semester Settings → การ์ด <strong>Check-in Rules</strong> → ปิด <em>Require OTP</em> แล้วกด Save</Step>
+                <Step n="2">คัดลอก <strong>Course Check-in Link</strong> จากการ์ดเดียวกัน ส่งเข้ากลุ่ม LINE ของรายวิชาครั้งเดียว (ปักหมุดไว้) — ใช้ได้ทุกคาบตลอดเทอม</Step>
+                <Step n="3">ทุกคาบ นักศึกษาเปิดลิงก์เดิม กรอกชื่อ-นามสกุล + รหัสนักศึกษา (ครั้งต่อไปเครื่องจะจำไว้ให้ แค่กด Check In)</Step>
+                <Step n="4">เช็คชื่อได้เฉพาะตอนที่คาบเปิดอยู่ (ภายใน Check-in Window) — นอกเวลานั้นลิงก์จะขึ้นว่า &quot;ยังไม่เปิดเช็คชื่อ&quot;</Step>
+                <Note>ชื่อต้องสะกดตรงกับรายชื่อที่ import ไว้ — ระบบไม่สนคำนำหน้า (นาย/นางสาว/Mr.), ช่องว่าง และตัวพิมพ์เล็ก-ใหญ่ ถ้ากรอกไม่ตรง นักศึกษาจะเห็นข้อความให้ตรวจตัวสะกดแล้วลองใหม่เองได้ ลิงก์นี้เป็นลิงก์สาธารณะ ใครได้ลิงก์ก็เช็คชื่อแทนคนที่รู้ชื่อ+รหัสได้ในช่วงเวลาที่เปิดรับ — ถ้าต้องการหลักฐานว่าอยู่ในห้องด้วย ให้ตั้ง GPS Check เป็น Record only หรือ Enforce ไว้ด้วย</Note>
+              </Section>
             </>
           )}
 
@@ -422,9 +438,15 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
                 เพื่อแก้สถานะให้นักศึกษารายคน — ถ้าเป็นตึกที่ GPS เพี้ยนมาก (fail พร้อมกันหลายคนทั้งที่อยู่ในห้อง)
                 ปรับ GPS Radius ได้สูงสุดถึง 1000 m ทั้งใน Semester Settings และตอน Open Session
               </FAQ>
+              <FAQ q="ไม่อยากให้นักศึกษาต้องมาแจ้งเรื่อง GPS ไม่ผ่านทีละคน (เช่น iPhone ไม่ยอมให้ตำแหน่ง) ทำยังไง?">
+                ตั้ง <strong>GPS Check: Record only</strong> ในการ์ด Check-in Rules ของ Semester Settings — ระบบยังเก็บตำแหน่งไว้ให้ดูภายหลัง
+                (ขึ้นป้าย 📍 No location / Out of range ในหน้า session) แต่ไม่มีผลกับสถานะ นักศึกษาที่ไม่มีตำแหน่งก็นับว่ามาเรียนทันที
+                ไม่มีใครค้างรอ approve
+              </FAQ>
               <FAQ q="สอนออนไลน์ นักศึกษาเช็คชื่อจากบ้านไม่ผ่าน GPS ทุกคน ทำยังไง?">
-                ขยาย GPS Radius ไม่ช่วย เพราะนักศึกษาไม่ได้อยู่ในพื้นที่จริง — ตอนเปิด Session ให้ปิด
-                <strong> Enable GPS check</strong> แทน (ในการ์ด Settings) จะข้ามการตรวจตำแหน่งทั้งหมด เช็คชื่อผ่านได้จากทุกที่
+                ขยาย GPS Radius ไม่ช่วย เพราะนักศึกษาไม่ได้อยู่ในพื้นที่จริง — ตอนเปิด Session ให้เลือก
+                <strong> GPS Check: Off</strong> แทน (ในการ์ด Settings) จะข้ามการตรวจตำแหน่งทั้งหมด เช็คชื่อผ่านได้จากทุกที่
+                (ถ้าสอนออนไลน์ทั้งเทอม ตั้งเป็น Off ที่ Check-in Rules ของ Semester Settings ได้เลย)
                 ถ้าคาบนั้นเปิดไปแล้วและมีคน GPS Fail ค้างอยู่ ไปที่ <Chip>Summary</Chip> กดปุ่ม
                 &quot;🌐 ปิด GPS ย้อนหลัง&quot; แล้วเลือก session ที่สอนออนไลน์ — ระบบจะปิด GPS ให้ session นั้นและ
                 เปลี่ยนทุกคนที่ GPS Fail เป็น Present ให้อัตโนมัติ

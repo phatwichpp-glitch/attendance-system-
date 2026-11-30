@@ -32,6 +32,12 @@ export interface Session {
   closed_at: string;
   late_enabled?: boolean;         // false = check-ins are never marked "late" (defaults true)
   gps_enabled?: boolean;          // false = geofence is skipped entirely — online class (defaults true)
+  // How the geofence result is used (see GpsMode). Sessions predating this field
+  // only have gps_enabled — resolveGpsMode() in lib/checkin-rules.ts derives it.
+  gps_mode?: GpsMode;
+  // false = no OTP: students open the course's stable check-in link and enter
+  // first name + last name + student ID, which must match the roster (defaults true).
+  otp_enabled?: boolean;
   // Week labels
   week_number?: number;
   week_label?: string;
@@ -51,6 +57,11 @@ export interface Session {
 }
 
 export type AttendanceStatus = "present" | "late" | "absent" | "gps_fail";
+
+// "enforce" = outside the radius / no location → status gps_fail (original behavior)
+// "record"  = location is collected and stored for later review, but never affects status
+// "off"     = location isn't requested at all (online class)
+export type GpsMode = "enforce" | "record" | "off";
 
 export interface AttendanceRecord {
   attendance_id: string;
@@ -133,7 +144,9 @@ export interface Settings {
   otp_expire_min: number;
   late_after_min: number;
   late_enabled: boolean;
-  gps_enabled: boolean;
+  gps_enabled: boolean;           // legacy — superseded by gps_mode, kept so old saved prefs still load
+  gps_mode: GpsMode;
+  otp_enabled: boolean;
   save_gps_fail: boolean;
   warn_low_accuracy: boolean;
   show_countdown: boolean;
@@ -145,6 +158,8 @@ export const DEFAULT_SETTINGS: Settings = {
   late_after_min: 15,
   late_enabled: true,
   gps_enabled: true,
+  gps_mode: "enforce",
+  otp_enabled: true,
   save_gps_fail: true,
   warn_low_accuracy: true,
   show_countdown: false,
@@ -177,12 +192,20 @@ export interface SemesterConfig {
   default_lat?: number;          // classroom location used for auto-opened sessions (no device present)
   default_lng?: number;
   auto_open_lead_min?: number;   // open (and notify) this many minutes before the scheduled class time
+  // Check-in rules — applied to every session of this course (auto-open, Quick
+  // Open, and as the defaults on the manual Open Session page). Rows predating
+  // these columns read as the original behavior: OTP on, GPS enforced, late on.
+  otp_enabled?: boolean;
+  gps_mode?: GpsMode;
+  late_enabled?: boolean;
 }
 
 export type CheckInState =
   | "loading"
   | "session_invalid"
   | "session_expired"
+  | "not_open"          // course link opened while no session is open for that course
+  | "name_mismatch"     // no-OTP mode: typed name doesn't match the roster entry for that ID
   | "ready"
   | "submitting"
   | "success_present"

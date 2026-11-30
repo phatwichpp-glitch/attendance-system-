@@ -19,6 +19,7 @@ import SemesterConfigForm, {
   DEFAULT_SEMESTER_FORM,
   SemesterFormState,
   buildTeachingSchedule,
+  semesterNeedsLocation,
 } from "@/components/SemesterConfigForm";
 
 type WizardStep = "upload" | "mapper" | "preview" | "semester" | "done" | "error";
@@ -166,6 +167,9 @@ export default function ImportClient() {
           default_lat: semester.default_lat,
           default_lng: semester.default_lng,
           auto_open_lead_min: semester.auto_open_lead_min,
+          otp_enabled: semester.otp_enabled,
+          gps_mode: semester.gps_mode,
+          late_enabled: semester.late_enabled,
         } : undefined,
       };
       const res = await fetch("/api/sheets/import", {
@@ -504,7 +508,7 @@ export default function ImportClient() {
                 !semester.semester_start ||
                 countWeeksBetween(semester.semester_start, semester.semester_end) === 0 ||
                 semester.teaching_days.length === 0 ||
-                (semester.auto_open_enabled && (semester.default_lat == null || semester.default_lng == null)) ||
+                semesterNeedsLocation(semester) ||
                 (!!existingRoster && existingRoster.length > 0 && !overwriteAck)
               }
               className="btn-primary flex-1"

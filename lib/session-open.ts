@@ -9,6 +9,8 @@ import { Session } from "@/types";
 import { getWeekLabel } from "@/lib/week-utils";
 import { calcPeriodEnd } from "@/lib/period-utils";
 import { getBangkokNow } from "@/lib/schedule-time";
+import { parseGpsMode } from "@/lib/checkin-rules";
+import { GpsMode } from "@/types";
 
 export interface OpenSessionInput {
   course_id: string;
@@ -19,7 +21,9 @@ export interface OpenSessionInput {
   radius_m: number | string;
   late_after_min: number | string;
   late_enabled?: boolean;
-  gps_enabled?: boolean;
+  gps_enabled?: boolean;   // legacy on/off — used only when gps_mode is absent
+  gps_mode?: GpsMode;
+  otp_enabled?: boolean;   // false = no OTP, check in via the course link with name + ID
   otp_expire_min: number | string;
   week_number?: number;
   week_label?: string;
@@ -66,6 +70,8 @@ export async function openSessionForCourse(
     late_after_min,
     late_enabled = true,
     gps_enabled = true,
+    gps_mode: rawGpsMode,
+    otp_enabled = true,
     otp_expire_min,
     week_number,
     week_label,
@@ -101,6 +107,15 @@ export async function openSessionForCourse(
   const parsedRadius = parseInt(String(radius_m), 10);
   const parsedLateAfter = parseInt(String(late_after_min), 10);
   const parsedOtpExpire = parseInt(String(otp_expire_min), 10);
+  // Untrusted request body on the manual path — only accept a known mode.
+  const gpsMode: GpsMode = parseGpsMode(rawGpsMode) ?? (gps_enabled === false ? "off" : "enforce");
+  const rules = {
+    late_enabled: !!late_enabled,
+    gps_enabled: gpsMode !== "off",
+    gps_mode: gpsMode,
+    otp_enabled: otp_enabled !== false,
+  };
+  const courseRef = { course_id, section };
 
   // ── Two check-ins (double period, separate check-ins) ──────────────────────
   if (periodCount >= 2 && check_in_mode === "double") {
@@ -129,8 +144,7 @@ export async function openSessionForCourse(
       lng: is_past_session ? 0 : parsedLng,
       radius_m: parsedRadius,
       late_after_min: parsedLateAfter,
-      late_enabled: !!late_enabled,
-      gps_enabled: !!gps_enabled,
+      ...rules,
       otp_expire_min: parsedOtpExpire,
       opened_at: "", // inactive until teacher opens it
       closed_at: is_past_session ? new Date().toISOString() : "",
@@ -156,8 +170,7 @@ export async function openSessionForCourse(
       lng: is_past_session ? 0 : parsedLng,
       radius_m: parsedRadius,
       late_after_min: parsedLateAfter,
-      late_enabled: !!late_enabled,
-      gps_enabled: !!gps_enabled,
+      ...rules,
       otp_expire_min: parsedOtpExpire,
       opened_at: new Date().toISOString(),
       closed_at: is_past_session ? new Date().toISOString() : "",
@@ -186,7 +199,10 @@ export async function openSessionForCourse(
     }
 
     // Only register Part 1 in session-store (Part 2 opens later)
-    await registerSession(part1Data.session_id, spreadsheetId, accessToken, part1Data.otp);
+    await registerSession(
+      part1Data.session_id, spreadsheetId, accessToken, part1Data.otp,
+      is_past_session ? undefined : courseRef
+    );
 
     return { mode: "double", session: part1Data, linked_session: part2Data, spreadsheetId };
   }
@@ -208,8 +224,7 @@ export async function openSessionForCourse(
     lng: is_past_session ? 0 : parsedLng,
     radius_m: parsedRadius,
     late_after_min: parsedLateAfter,
-    late_enabled: !!late_enabled,
-    gps_enabled: !!gps_enabled,
+    ...rules,
     otp_expire_min: parsedOtpExpire,
     opened_at: new Date().toISOString(),
     closed_at: is_past_session ? new Date().toISOString() : "",
@@ -224,8 +239,11 @@ export async function openSessionForCourse(
 
   await createSession(accessToken, spreadsheetId, sessionData);
 
-  // Register in session-store
-  await registerSession(sessionData.session_id, spreadsheetId, accessToken, sessionData.otp);
+  // Register in session-store (past sessions are born closed — nothing to check in to)
+  await registerSession(
+    sessionData.session_id, spreadsheetId, accessToken, sessionData.otp,
+    is_past_session ? undefined : courseRef
+  );
 
   return { mode: "single", session: sessionData, spreadsheetId };
 }

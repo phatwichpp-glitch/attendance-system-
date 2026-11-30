@@ -20,6 +20,16 @@ const SESSION_TTL_MS = SESSION_TTL_S * 1000;
 
 const sessionKey = (sessionId: string) => `attendance:session:${sessionId}`;
 const otpKey = (otp: string) => `attendance:otp:${otp}`;
+// Course index: spreadsheet + course + section → the most recently opened session,
+// backing the stable per-course check-in link (lib/checkin-rules.ts). Keyed by
+// spreadsheetId too, since course codes are only unique within one admin's sheet.
+const courseKey = (spreadsheetId: string, courseId: string, section: string) =>
+  `attendance:course:${spreadsheetId}:${courseId}:${section}`;
+
+export interface CourseRef {
+  course_id: string;
+  section: string;
+}
 
 interface RedisEntry {
   spreadsheetId: string;
@@ -36,6 +46,7 @@ interface MemEntry {
 
 const store = new Map<string, MemEntry>();
 const otpIndex = new Map<string, string>(); // OTP → sessionId
+const courseIndex = new Map<string, string>(); // courseKey → sessionId
 
 function evictExpired(): void {
   const now = Date.now();
@@ -49,27 +60,62 @@ function evictExpired(): void {
       otpIndex.delete(otp);
     }
   }
+  for (const [key, sid] of courseIndex) {
+    if (!store.has(sid)) {
+      courseIndex.delete(key);
+    }
+  }
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
+/**
+ * @param course Pass only when the session is being *opened* (new session, Part 2
+ * activation, reopen) — it points the course's stable check-in link at this
+ * session. Periodic TTL refreshes (admin polling, scheduler tick) must omit it,
+ * so an older still-open session (e.g. a Part 1 page left open) can't steal the
+ * link back from a newer one.
+ */
 export async function registerSession(
   sessionId: string,
   spreadsheetId: string,
   accessToken: string,
-  otp?: string
+  otp?: string,
+  course?: CourseRef
 ): Promise<void> {
   const redis = getRedis();
   if (redis) {
     const entry: RedisEntry = { spreadsheetId, sealedAccessToken: sealSecret(accessToken) };
     await redis.set(sessionKey(sessionId), entry, { ex: SESSION_TTL_S });
     if (otp) await redis.set(otpKey(otp), sessionId, { ex: SESSION_TTL_S });
+    if (course) {
+      await redis.set(courseKey(spreadsheetId, course.course_id, course.section), sessionId, { ex: SESSION_TTL_S });
+    }
     return;
   }
 
   evictExpired();
   store.set(sessionId, { spreadsheetId, accessToken, expiresAt: Date.now() + SESSION_TTL_MS });
   if (otp) otpIndex.set(otp, sessionId);
+  if (course) courseIndex.set(courseKey(spreadsheetId, course.course_id, course.section), sessionId);
+}
+
+/** Resolves a course's stable check-in link to its most recently opened session.
+ *  The caller still has to check that session's own closed/expired state. */
+export async function lookupByCourse(
+  spreadsheetId: string,
+  courseId: string,
+  section: string
+): Promise<{ sessionId: string; spreadsheetId: string; accessToken: string } | undefined> {
+  const key = courseKey(spreadsheetId, courseId, section);
+  const redis = getRedis();
+  const sessionId = redis ? await redis.get<string>(key) : courseIndex.get(key);
+  if (!sessionId) return undefined;
+  const data = await lookupSession(sessionId);
+  // The stored spreadsheetId must match the link's — the link is public, so this
+  // stops a crafted link from borrowing another admin's session.
+  if (!data || data.spreadsheetId !== spreadsheetId) return undefined;
+  return { sessionId, ...data };
 }
 
 export async function lookupSession(

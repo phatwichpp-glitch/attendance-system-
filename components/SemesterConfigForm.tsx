@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import Toggle from "@/components/Toggle";
-import { DAY_NAMES, TeachingDay } from "@/types";
+import { DAY_NAMES, GpsMode, TeachingDay } from "@/types";
 import { PERIOD_STARTS, addMinutes, nearestPeriod } from "@/lib/period-utils";
 import { countWeeksBetween } from "@/lib/week-utils";
+import { courseCheckinPath } from "@/lib/checkin-rules";
 
 const GpsMapPicker = dynamic(() => import("@/app/admin/setup/GpsMapPicker"), {
   ssr: false,
@@ -35,7 +36,22 @@ export interface SemesterFormState {
   default_lat?: number;
   default_lng?: number;
   auto_open_lead_min: number;
+  otp_enabled: boolean;
+  gps_mode: GpsMode;
+  late_enabled: boolean;
 }
+
+/** True when auto-open needs a pinned classroom location — not for GPS-off courses,
+ *  which never measure distance. */
+export function semesterNeedsLocation(s: SemesterFormState): boolean {
+  return s.auto_open_enabled && s.gps_mode !== "off" && (s.default_lat == null || s.default_lng == null);
+}
+
+const GPS_MODE_OPTIONS: { value: GpsMode; label: string; hint: string }[] = [
+  { value: "enforce", label: "Enforce", hint: "อยู่นอกรัศมีหรือไม่มีตำแหน่ง = GPS Fail (ต้องให้อาจารย์ approve เองจึงจะนับว่ามาเรียน)" },
+  { value: "record",  label: "Record only", hint: "เก็บตำแหน่งไว้ดูภายหลังเท่านั้น ไม่มีผลกับสถานะ — ไม่มีตำแหน่งหรืออยู่นอกรัศมีก็ยังนับว่ามาเรียน" },
+  { value: "off",     label: "Off", hint: "ไม่ขอตำแหน่งเลย — เหมาะกับสอนออนไลน์ หรือไม่ต้องการตรวจตำแหน่ง" },
+];
 
 export const DEFAULT_SEMESTER_FORM: SemesterFormState = {
   semester_start: "",
@@ -51,6 +67,9 @@ export const DEFAULT_SEMESTER_FORM: SemesterFormState = {
   attendance_threshold: 80,
   auto_open_enabled: false,
   auto_open_lead_min: 3,
+  otp_enabled: true,
+  gps_mode: "enforce",
+  late_enabled: true,
 };
 
 /** Derives the TeachingDay[] payload SemesterConfig expects from the form's per-day maps. */
@@ -101,6 +120,9 @@ interface SemesterConfigFormProps {
   /** When set, the Auto-Open card shows this course's Classroom Display link. */
   courseId?: string;
   section?: string;
+  /** When set (with courseId/section), the Check-in Rules card shows the course's
+   *  stable student check-in link. Unknown before the course exists (Import). */
+  spreadsheetId?: string;
 }
 
 export default function SemesterConfigForm({
@@ -108,7 +130,21 @@ export default function SemesterConfigForm({
   onChange: setSemester,
   courseId,
   section,
+  spreadsheetId,
 }: SemesterConfigFormProps) {
+  const [linkCopied, setLinkCopied] = useState(false);
+  // Only ever rendered client-side (after the page's own data fetch), so reading
+  // window here can't cause a hydration mismatch.
+  const courseLink = courseId && section && spreadsheetId && typeof window !== "undefined"
+    ? window.location.origin + courseCheckinPath(spreadsheetId, courseId, section)
+    : "";
+  const copyCourseLink = () => {
+    if (!courseLink) return;
+    navigator.clipboard.writeText(courseLink).then(() => {
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2000);
+    }).catch(() => {});
+  };
   // "ok" = the scheduler holds a working refresh token for this account,
   // "unknown" = never registered (needs one fresh login), "invalid" = token died.
   const [tokenStatus, setTokenStatus] = useState<"ok" | "invalid" | "unknown" | null>(null);
@@ -309,13 +345,114 @@ export default function SemesterConfigForm({
       </div>
 
       <div className="card space-y-4">
-        <h2 className="font-medium text-gray-900">Default Attendance Settings</h2>
-        <SemesterSlider label="GPS Radius" value={semester.default_gps_radius} min={50} max={1000} step={10} unit="m"
-          onChange={(v) => setSemester((s) => ({ ...s, default_gps_radius: v }))} />
-        <SemesterSlider label="OTP Duration" value={semester.default_otp_min} min={1} max={180} step={1} unit="min"
-          onChange={(v) => setSemester((s) => ({ ...s, default_otp_min: v }))} />
-        <SemesterSlider label="Late After" value={semester.default_late_min} min={1} max={90} step={1} unit="min"
-          onChange={(v) => setSemester((s) => ({ ...s, default_late_min: v }))} />
+        <div>
+          <h2 className="font-medium text-gray-900">Check-in Rules</h2>
+          <p className="text-[11px] mt-0.5" style={{ color: "#5F5E5A" }}>
+            ใช้กับทุกคาบของวิชานี้ — ทั้งคาบที่ระบบเปิดอัตโนมัติ, Quick Open และเป็นค่าเริ่มต้นตอนเปิดคาบเอง
+          </p>
+        </div>
+
+        {/* OTP */}
+        <div className="space-y-1.5">
+          <Toggle
+            label="Require OTP"
+            checked={semester.otp_enabled}
+            onChange={(v) => setSemester((s) => ({ ...s, otp_enabled: v }))}
+          />
+          <p className="text-[11px]" style={{ color: "#5F5E5A" }}>
+            {semester.otp_enabled
+              ? "นักศึกษากรอกรหัส OTP 6 หลักของคาบนั้น (อาจารย์จดบนกระดาน/ฉายจอ หรือนักศึกษาสแกน QR)"
+              : "ไม่ใช้ OTP — นักศึกษาเปิดลิงก์ประจำวิชา แล้วกรอกชื่อ-นามสกุล + รหัสนักศึกษา ซึ่งต้องตรงกับรายชื่อในระบบ เช็คชื่อได้เฉพาะช่วงเวลาที่คาบเปิดรับอยู่"}
+          </p>
+        </div>
+
+        {/* Course link — works for every session of this course, in either OTP mode */}
+        {courseLink && (
+          <div className="rounded-lg px-3 py-2.5 space-y-2"
+            style={{ backgroundColor: semester.otp_enabled ? "#f9fafb" : "#E6F1FB", border: "0.5px solid rgba(0,0,0,0.08)" }}>
+            <p className="text-[12px] font-medium" style={{ color: "#374151" }}>Course Check-in Link</p>
+            <div className="flex gap-2">
+              <input readOnly value={courseLink} className="input text-[12px] flex-1 min-w-0"
+                onFocus={(e) => e.currentTarget.select()} />
+              <button type="button" onClick={copyCourseLink} className="btn-outline text-[12px] shrink-0"
+                style={{ minHeight: 34, padding: "6px 12px" }}>
+                {linkCopied ? "Copied ✓" : "Copy"}
+              </button>
+            </div>
+            <p className="text-[11px]" style={{ color: "#5F5E5A" }}>
+              ส่งลิงก์นี้เข้ากลุ่ม LINE ของรายวิชาครั้งเดียว (ปักหมุดไว้) — ใช้ได้ทุกคาบ ลิงก์จะพาไปคาบที่เปิดอยู่ตอนนั้นเอง
+              {semester.otp_enabled ? " และยังต้องกรอก OTP เหมือนเดิม" : ""}
+              {" "}กด Save ก่อนเพื่อให้ค่าที่เปลี่ยนมีผล
+            </p>
+          </div>
+        )}
+
+        <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
+
+        {/* GPS */}
+        <div className="space-y-2">
+          <label className="block text-[13px] text-gray-700">GPS Check</label>
+          <div className="flex gap-2">
+            {GPS_MODE_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setSemester((s) => ({ ...s, gps_mode: opt.value }))}
+                className="flex-1 rounded-lg text-[12px] font-medium transition-colors"
+                style={{
+                  padding: "6px 0",
+                  border: semester.gps_mode === opt.value ? "2px solid #185FA5" : "1px solid #d1d5db",
+                  backgroundColor: semester.gps_mode === opt.value ? "#E6F1FB" : "white",
+                  color: semester.gps_mode === opt.value ? "#185FA5" : "#374151",
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px]" style={{ color: "#5F5E5A" }}>
+            {GPS_MODE_OPTIONS.find((o) => o.value === semester.gps_mode)?.hint}
+          </p>
+        </div>
+        <div className={semester.gps_mode === "off" ? "opacity-40 pointer-events-none" : ""}>
+          <SemesterSlider label="GPS Radius" value={semester.default_gps_radius} min={50} max={1000} step={10} unit="m"
+            onChange={(v) => setSemester((s) => ({ ...s, default_gps_radius: v }))} />
+        </div>
+
+        <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
+
+        {/* Check-in window */}
+        <div>
+          <SemesterSlider
+            label={semester.otp_enabled ? "OTP Duration" : "Check-in Window"}
+            value={semester.default_otp_min} min={1} max={180} step={1} unit="min"
+            onChange={(v) => setSemester((s) => ({ ...s, default_otp_min: v }))} />
+          <p className="text-[11px] mt-1" style={{ color: "#5F5E5A" }}>
+            {semester.otp_enabled
+              ? "รหัส OTP ใช้ได้กี่นาทีหลังคาบเปิด — หมดเวลาแล้วระบบปิดคาบและบันทึกคนที่ไม่ได้เช็คชื่อเป็นขาด"
+              : "เปิดรับเช็คชื่อกี่นาทีหลังคาบเปิด (แนะนำ 10 นาที) — หมดเวลาแล้วระบบปิดคาบและบันทึกคนที่ไม่ได้เช็คชื่อเป็นขาด"}
+          </p>
+        </div>
+
+        <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
+
+        {/* Late */}
+        <Toggle
+          label="Enable late status"
+          checked={semester.late_enabled}
+          onChange={(v) => setSemester((s) => ({ ...s, late_enabled: v }))}
+        />
+        <div className={semester.late_enabled ? "" : "opacity-40 pointer-events-none"}>
+          <SemesterSlider label="Late After" value={semester.default_late_min} min={1} max={90} step={1} unit="min"
+            onChange={(v) => setSemester((s) => ({ ...s, default_late_min: v }))} />
+        </div>
+        {!semester.late_enabled && (
+          <p className="text-[11px] -mt-2" style={{ color: "#5F5E5A" }}>
+            ปิดสถานะสาย — ทุกคนที่เช็คชื่อทันในเวลาที่เปิดรับนับเป็น Present
+          </p>
+        )}
+
+        <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
         <div>
           <div className="flex justify-between text-[13px] mb-1">
             <label className="text-gray-700">Attendance Threshold</label>
@@ -367,19 +504,24 @@ export default function SemesterConfigForm({
                 กรุณาตรวจสอบการตั้งค่า cron/CRON_SECRET กับผู้ดูแลระบบที่ดูแลการ deploy
               </div>
             )}
-            <p className="text-[11px]" style={{ color: "#5F5E5A" }}>
-              เลือกตำแหน่งห้องเรียนบนแผนที่ ใช้สำหรับตรวจ GPS ตอนระบบเปิดคาบให้อัตโนมัติ (ไม่มีอุปกรณ์ ณ ตอนเปิด)
-            </p>
-            <GpsMapPicker
-              lat={semester.default_lat ?? DEFAULT_MAP_LAT}
-              lng={semester.default_lng ?? DEFAULT_MAP_LNG}
-              radiusM={semester.default_gps_radius}
-              onPick={(coords) => setSemester((s) => ({ ...s, default_lat: coords.lat, default_lng: coords.lng }))}
-            />
-            {(semester.default_lat == null || semester.default_lng == null) && (
-              <p className="text-[12px]" style={{ color: "#A32D2D" }}>
-                กรุณาเลือกตำแหน่งบนแผนที่ก่อนเปิดใช้งาน auto-open
-              </p>
+            {/* A GPS-off course never measures distance — no classroom pin needed. */}
+            {semester.gps_mode !== "off" && (
+              <>
+                <p className="text-[11px]" style={{ color: "#5F5E5A" }}>
+                  เลือกตำแหน่งห้องเรียนบนแผนที่ ใช้สำหรับตรวจ GPS ตอนระบบเปิดคาบให้อัตโนมัติ (ไม่มีอุปกรณ์ ณ ตอนเปิด)
+                </p>
+                <GpsMapPicker
+                  lat={semester.default_lat ?? DEFAULT_MAP_LAT}
+                  lng={semester.default_lng ?? DEFAULT_MAP_LNG}
+                  radiusM={semester.default_gps_radius}
+                  onPick={(coords) => setSemester((s) => ({ ...s, default_lat: coords.lat, default_lng: coords.lng }))}
+                />
+                {(semester.default_lat == null || semester.default_lng == null) && (
+                  <p className="text-[12px]" style={{ color: "#A32D2D" }}>
+                    กรุณาเลือกตำแหน่งบนแผนที่ก่อนเปิดใช้งาน auto-open
+                  </p>
+                )}
+              </>
             )}
             <div className="rounded-lg px-3 py-2.5 space-y-1.5 text-[12px]"
               style={{ backgroundColor: "#f9fafb", border: "0.5px solid rgba(0,0,0,0.08)" }}>
@@ -388,7 +530,7 @@ export default function SemesterConfigForm({
                 <Link href="/admin/notifications" className="underline" style={{ color: "#185FA5" }}>
                   ตั้งค่าแจ้งเตือนทาง LINE
                 </Link>
-                {" "}— รับ OTP และลิงก์เช็คชื่อทันทีที่ระบบเปิดคาบให้
+                {" "}— รับ{semester.otp_enabled ? " OTP และ" : ""}ลิงก์เช็คชื่อทันทีที่ระบบเปิดคาบให้
               </p>
               {courseId && section && (
                 <p style={{ color: "#5F5E5A" }}>

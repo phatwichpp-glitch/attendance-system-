@@ -16,7 +16,8 @@ export async function GET(
     const section = req.nextUrl.searchParams.get("section") ?? undefined;
     const spreadsheetId = await initializeSpreadsheet(session.access_token);
     const config = await getSemesterConfig(session.access_token, spreadsheetId, courseId, section);
-    return NextResponse.json({ config });
+    // spreadsheetId lets the settings page build the course's public check-in link.
+    return NextResponse.json({ config, spreadsheetId });
   } catch (err) {
     console.error("[semester-config GET]", err);
     return NextResponse.json({ error: "Failed to fetch" }, { status: 500 });

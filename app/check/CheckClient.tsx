@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
-import { CheckInState } from "@/types";
+import { CheckInState, GpsMode } from "@/types";
 import { useClock } from "@/lib/hooks/useClock";
 import { calculateDistance } from "@/lib/haversine";
 
@@ -110,7 +110,39 @@ interface Result {
   gps_pass?: boolean;
   duplicate?: boolean;
   flagged?: boolean;
+  gps_mode?: GpsMode;
   error?: string;
+}
+
+// Public session info returned by the check-in pre-check (see publicSessionInfo
+// in the check-in route) — never includes the OTP.
+interface PublicSessionInfo {
+  course_id: string;
+  section: string;
+  period: string;
+  otp_enabled?: boolean;
+  gps_mode?: GpsMode;
+}
+
+// No-OTP course link: remember who checked in on this device, so next class the
+// student only has to open the link and tap Check In. Per-device convenience only.
+const IDENTITY_KEY = "checkin_identity";
+interface SavedIdentity { student_id: string; firstname: string; lastname: string }
+
+function loadIdentity(): SavedIdentity | null {
+  try {
+    const raw = localStorage.getItem(IDENTITY_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as Partial<SavedIdentity>;
+    if (typeof v.student_id !== "string" || typeof v.firstname !== "string" || typeof v.lastname !== "string") return null;
+    return v as SavedIdentity;
+  } catch {
+    return null;
+  }
+}
+
+function saveIdentity(v: SavedIdentity): void {
+  try { localStorage.setItem(IDENTITY_KEY, JSON.stringify(v)); } catch { /* storage unavailable */ }
 }
 
 const RETRY_DELAYS = [1000, 2000, 4000];
@@ -222,6 +254,13 @@ const INPUT_BASE: React.CSSProperties = {
   transition: "border-color 0.15s, box-shadow 0.15s",
   display: "block",
 };
+// Names aren't codes — proportional font, no letter spacing, room for Thai vowels/tones.
+const NAME_INPUT: React.CSSProperties = {
+  ...INPUT_BASE,
+  fontFamily: "inherit",
+  letterSpacing: 0,
+  fontSize: 17,
+};
 const INPUT_SUB: React.CSSProperties = {
   fontSize: 11,
   color: "#9ca3af",
@@ -274,11 +313,22 @@ export default function CheckClient() {
   const sessionId = sp.get("s") ?? "";
   const otp       = sp.get("o") ?? "";
   const sid       = sp.get("sid") ?? "";
-  const isManual  = !sessionId && !otp;
+  // Stable per-course link (/check?c=…&sec=…&sid=…) — resolves to whichever
+  // session of that course is open right now; see courseCheckinPath().
+  const courseParam  = sp.get("c") ?? "";
+  const sectionParam = sp.get("sec") ?? "";
+  const isCourseLink = !sessionId && !!courseParam && !!sid;
+  const isManual  = !sessionId && !otp && !isCourseLink;
 
   const [state, setState]             = useState<CheckInState>("loading");
   const [studentId, setStudentId]     = useState("");
   const [manualOtp, setManualOtp]     = useState("");
+  const [firstname, setFirstname]     = useState("");
+  const [lastname, setLastname]       = useState("");
+  // Session rules, learned from the pre-check. Manual mode can't know them until
+  // submit, so it keeps the original assumptions (OTP on, GPS enforced).
+  const [otpEnabled, setOtpEnabled]   = useState(true);
+  const [gpsMode, setGpsMode]         = useState<GpsMode>("enforce");
   const [gpsStatus, setGpsStatus]     = useState<GpsStatus>("loading");
   const [gpsCoords, setGpsCoords]     = useState<{ lat: number; lng: number } | null>(null);
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
@@ -348,34 +398,70 @@ export default function CheckClient() {
     fingerprintRef.current = getOrCreateFingerprint();
     gpuFingerprintRef.current = generateGpuFingerprint();
     setInAppBrowser(detectInAppBrowser());
-    requestGps();
 
-    if (isManual) { setState("ready"); return; }
-    if (!sessionId || !otp) { setState("session_invalid"); return; }
+    // Manual mode doesn't know the session's GPS rule yet — ask up front as before.
+    if (isManual) { requestGps(); setState("ready"); return; }
 
-    fetchCheckin({ session_id: sessionId, otp, spreadsheet_id: sid })
+    // QR / course link: learn the session's rules first, so an online (GPS off)
+    // class never triggers a location prompt at all.
+    const applySession = (info: PublicSessionInfo) => {
+      setSession({ courseId: info.course_id, period: info.period, section: info.section });
+      const mode: GpsMode = info.gps_mode ?? "enforce";
+      setOtpEnabled(info.otp_enabled !== false);
+      setGpsMode(mode);
+      if (mode !== "off") requestGps();
+      if (isCourseLink && info.otp_enabled === false) {
+        const saved = loadIdentity();
+        if (saved) {
+          setStudentId(saved.student_id);
+          setFirstname(saved.firstname);
+          setLastname(saved.lastname);
+        }
+      }
+    };
+
+    let precheck: object;
+    if (isCourseLink) {
+      precheck = { course_id: courseParam, section: sectionParam, spreadsheet_id: sid };
+    } else if (sessionId && otp) {
+      precheck = { session_id: sessionId, otp, spreadsheet_id: sid };
+    } else {
+      setState("session_invalid");
+      return;
+    }
+
+    fetchCheckin(precheck)
       .then((r) => r.json())
       .then((d) => {
+        if (d.error === "not_open") { setState("not_open"); return; }
         if (d.error === "session_expired") { setState("session_expired"); return; }
-        if (d.valid) {
-          if (d.session) setSession({ courseId: d.session.course_id, period: d.session.period, section: d.session.section });
+        if (d.valid && d.session) {
+          applySession(d.session as PublicSessionInfo);
           setState("ready");
         } else {
           setState("session_invalid");
         }
       })
       .catch(() => setState("session_invalid"));
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally runs once on mount; sessionId/otp are URL params that don't change
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally runs once on mount; all inputs are URL params that don't change
 
   useEffect(() => {
     if (state === "ready") setTimeout(() => inputRef.current?.focus(), 100);
   }, [state]);
 
-  // Name preview — once the ID (and OTP in manual mode) is complete, resolve the
+  // Which inputs this check-in needs. The OTP is typed in manual mode and on a
+  // course link whose session uses one (QR links carry it in the URL); a no-OTP
+  // course link instead asks for the student's name, matched against the roster.
+  const showOtpField   = isManual || (isCourseLink && otpEnabled);
+  const showNameFields = isCourseLink && !otpEnabled;
+
+  // Name preview — once the ID (and OTP when typed) is complete, resolve the
   // student's name so they can confirm it's really them before submitting.
   // One mistyped digit that matches a classmate would otherwise check them in.
-  const previewKey = `${studentId}|${isManual ? manualOtp : ""}`;
-  const previewActive = /^\d{9}$/.test(studentId) && (!isManual || /^\d{6}$/.test(manualOtp)) && state === "ready";
+  // Not used without OTP: the server refuses it there (the typed name is the check).
+  const previewKey = `${studentId}|${showOtpField ? manualOtp : ""}`;
+  const previewActive = otpEnabled && /^\d{9}$/.test(studentId)
+    && (!showOtpField || /^\d{6}$/.test(manualOtp)) && state === "ready";
   const preview: PreviewState =
     previewActive && previewResult?.key === previewKey ? previewResult.state : { status: "idle" };
 
@@ -388,6 +474,8 @@ export default function CheckClient() {
       try {
         const body = isManual
           ? { otp: manualOtp, student_id: studentId, preview: true }
+          : isCourseLink
+          ? { course_id: courseParam, section: sectionParam, spreadsheet_id: sid, otp: manualOtp, student_id: studentId, preview: true }
           : { session_id: sessionId, otp, spreadsheet_id: sid, student_id: studentId, preview: true };
         const res = await fetch("/api/sheets/checkin", {
           method: "POST",
@@ -409,33 +497,51 @@ export default function CheckClient() {
     }, 350);
     return () => { cancelled = true; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- previewKey encodes studentId+manualOtp
-  }, [previewActive, previewKey, isManual, state, sessionId, otp, sid]);
+  }, [previewActive, previewKey, isManual, isCourseLink, state, sessionId, otp, sid]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!/^\d{9}$/.test(studentId)) return;
-    if (isManual && !/^\d{6}$/.test(manualOtp)) return;
+    if (showOtpField && !/^\d{6}$/.test(manualOtp)) return;
+    // Last name is optional — some registrar records have a single name part.
+    if (showNameFields && !firstname.trim() && !lastname.trim()) return;
     setState("submitting");
     try {
       const samples = gpsSamplesRef.current;
-      const locationSignals = {
+      const locationSignals = gpsMode === "off" ? {} : {
+        lat: gpsCoords?.lat ?? null,
+        lng: gpsCoords?.lng ?? null,
         accuracy: gpsAccuracy ?? undefined,
         location_jitter_m: samples.length >= 2 ? computeJitterM(samples) : undefined,
         location_samples: samples.length,
       };
+      const device = { device_fingerprint: fingerprintRef.current, device_fingerprint_gpu: gpuFingerprintRef.current };
       const body = isManual
-        ? { otp: manualOtp, student_id: studentId, lat: gpsCoords?.lat ?? null, lng: gpsCoords?.lng ?? null, device_fingerprint: fingerprintRef.current, device_fingerprint_gpu: gpuFingerprintRef.current, ...locationSignals }
-        : { session_id: sessionId, otp, student_id: studentId, lat: gpsCoords?.lat ?? null, lng: gpsCoords?.lng ?? null, spreadsheet_id: sid, device_fingerprint: fingerprintRef.current, device_fingerprint_gpu: gpuFingerprintRef.current, ...locationSignals };
+        ? { otp: manualOtp, student_id: studentId, ...device, ...locationSignals }
+        : isCourseLink
+        ? {
+            course_id: courseParam, section: sectionParam, spreadsheet_id: sid, student_id: studentId,
+            ...(otpEnabled ? { otp: manualOtp } : { firstname: firstname.trim(), lastname: lastname.trim() }),
+            ...device, ...locationSignals,
+          }
+        : { session_id: sessionId, otp, student_id: studentId, spreadsheet_id: sid, ...device, ...locationSignals };
 
       const res  = await fetchCheckin(body);
       const data = await res.json() as Result;
 
       if (!res.ok) {
         if (data.error === "session_expired") { setState("session_expired"); return; }
+        if (data.error === "not_open") { setState("not_open"); return; }
+        if (data.error === "name_mismatch") { setState("name_mismatch"); return; }
         if (data.error && ["session_invalid", "session_not_found", "invalid_otp"].includes(data.error)) { setState("session_invalid"); return; }
         if (data.error === "not_found") { setState("not_found"); return; }
         if (data.error === "rate_limited") { setState("rate_limited"); return; }
         setState("error"); return;
+      }
+
+      // Remember this device's student for the next class (no-OTP course link only).
+      if (showNameFields) {
+        saveIdentity({ student_id: studentId, firstname: firstname.trim(), lastname: lastname.trim() });
       }
 
       setResult(data);
@@ -449,6 +555,8 @@ export default function CheckClient() {
   };
 
   const reset = () => { setStudentId(""); setManualOtp(""); setResult(null); setState("ready"); };
+  // Back to the form with everything still filled in — for a typo in the name.
+  const backToForm = () => { setResult(null); setState("ready"); };
   const fmt   = (iso: string) => new Date(iso).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" }) + " น.";
 
   // Header course line
@@ -457,8 +565,13 @@ export default function CheckClient() {
   const headerColor = isTerminal ? "#A32D2D" : "#374151";
 
   const submitting  = state === "submitting";
-  const canSubmit   = studentId.length === 9 && (!isManual || manualOtp.length === 6)
-    && gpsStatus !== "loading" && preview.status !== "notfound" && preview.status !== "loading";
+  // Only an enforced GPS check is worth waiting for — in record mode a missing
+  // location never changes the result, so the student shouldn't be held up by it.
+  const canSubmit   = studentId.length === 9
+    && (!showOtpField || manualOtp.length === 6)
+    && (!showNameFields || !!firstname.trim() || !!lastname.trim())
+    && (gpsMode !== "enforce" || gpsStatus !== "loading")
+    && preview.status !== "notfound" && preview.status !== "loading";
 
   return (
     <>
@@ -484,7 +597,9 @@ export default function CheckClient() {
           </div>
 
           {/* ── In-app browser warning ───────────────────────────────────── */}
-          {inAppBrowser && (
+          {/* Only matters when GPS can fail the check-in — in record/off mode the
+              in-app browser works fine and the warning would just add friction. */}
+          {inAppBrowser && gpsMode === "enforce" && (
             <div style={{
               backgroundColor: "#FAEEDA", border: "1px solid #EF9F27", borderRadius: 12,
               padding: "12px 14px", fontSize: 12, color: "#78350F", lineHeight: 1.6,
@@ -513,12 +628,47 @@ export default function CheckClient() {
               <p style={rTitle("#A32D2D")}>Session Closed</p>
               <p style={R_SUB}>
                 {state === "session_expired"
-                  ? "คาบเรียนนี้ปิดแล้ว หรือรหัส OTP หมดอายุ"
+                  ? isCourseLink && !otpEnabled
+                    ? "หมดเวลาเช็คชื่อของคาบนี้แล้ว"
+                    : "คาบเรียนนี้ปิดแล้ว หรือรหัส OTP หมดอายุ"
                   : isManual ? "ไม่พบรหัส OTP นี้ หรือยังไม่มีคาบเรียนที่เปิดอยู่"
+                  : isCourseLink ? "รหัส OTP ไม่ถูกต้อง หรือลิงก์นี้ไม่ถูกต้อง"
                   : "QR code อาจหมดอายุหรือไม่ถูกต้อง"}
               </p>
               <p style={{ ...R_SUB, marginTop: 4 }}>กรุณาติดต่ออาจารย์ผู้สอน</p>
-              {isManual && <RetryBtn onClick={reset} />}
+              {(isManual || (isCourseLink && state === "session_invalid")) && <RetryBtn onClick={reset} />}
+            </div>
+          )}
+
+          {/* ── Course link opened while nothing is open ─────────────────── */}
+          {state === "not_open" && (
+            <div style={resultCard("blue")}>
+              <ResultIcon type="clock" color="#185FA5" />
+              <p style={rTitle("#185FA5")}>ยังไม่เปิดเช็คชื่อ</p>
+              <p style={{ ...R_SUB, color: "#1e3a5f" }}>
+                ตอนนี้ยังไม่มีคาบเรียนที่เปิดให้เช็คชื่อสำหรับวิชานี้
+              </p>
+              <p style={{ ...R_SUB, color: "#1e3a5f", marginTop: 4 }}>
+                ลิงก์นี้ใช้ได้ทุกคาบ — เปิดลิงก์เดิมอีกครั้งเมื่อถึงเวลาเรียน
+              </p>
+              <button onClick={() => window.location.reload()} className="_ci-btn" style={{ ...BTN, marginTop: 16 }}>
+                ลองอีกครั้ง
+              </button>
+            </div>
+          )}
+
+          {/* ── Name doesn't match the roster (no-OTP mode) ─────────────── */}
+          {state === "name_mismatch" && (
+            <div style={resultCard("red")}>
+              <ResultIcon type="user" color="#A32D2D" />
+              <p style={rTitle("#A32D2D")}>ชื่อไม่ตรงกับรายชื่อ</p>
+              <p style={{ ...R_SUB, color: "#7f1d1d" }}>
+                ชื่อ-นามสกุลที่กรอกไม่ตรงกับรายชื่อของรหัส <span style={{ fontFamily: "monospace" }}>{studentId}</span> ในระบบ
+              </p>
+              <p style={{ ...R_SUB, color: "#7f1d1d", marginTop: 4 }}>
+                ตรวจตัวสะกดให้ตรงกับรายชื่อที่อาจารย์ใช้ (ไม่ต้องใส่คำนำหน้าชื่อ) และตรวจว่ารหัสนักศึกษาถูกต้อง
+              </p>
+              <RetryBtn onClick={backToForm} />
             </div>
           )}
 
@@ -537,14 +687,19 @@ export default function CheckClient() {
                 </div>
               )}
 
-              {/* GPS status */}
-              <GpsRow
-                status={gpsStatus}
-                accuracy={gpsAccuracy}
-                showHelp={showHelp}
-                onToggleHelp={() => setShowHelp((v) => !v)}
-                onRetry={requestGps}
-              />
+              {/* GPS status — hidden entirely for an online (GPS off) session, and a
+                  low-key, non-blocking note when location is only being recorded. */}
+              {gpsMode === "record" ? (
+                <SoftGpsNote status={gpsStatus} />
+              ) : gpsMode === "enforce" ? (
+                <GpsRow
+                  status={gpsStatus}
+                  accuracy={gpsAccuracy}
+                  showHelp={showHelp}
+                  onToggleHelp={() => setShowHelp((v) => !v)}
+                  onRetry={requestGps}
+                />
+              ) : null}
 
               <form onSubmit={handleSubmit}>
                 {/* Student ID */}
@@ -583,8 +738,39 @@ export default function CheckClient() {
                   )}
                 </div>
 
-                {/* OTP — manual mode only */}
-                {isManual && (
+                {/* First + last name — no-OTP course link only; matched against the roster */}
+                {showNameFields && (
+                  <div style={{ marginBottom: 16 }}>
+                    <label style={LABEL}>First Name</label>
+                    <input
+                      type="text"
+                      value={firstname}
+                      onChange={(e) => setFirstname(e.target.value)}
+                      placeholder="ชื่อ"
+                      className="_ci-input"
+                      style={NAME_INPUT}
+                      autoComplete="given-name"
+                      disabled={submitting}
+                    />
+                    <label style={{ ...LABEL, marginTop: 12 }}>Last Name</label>
+                    <input
+                      type="text"
+                      value={lastname}
+                      onChange={(e) => setLastname(e.target.value)}
+                      placeholder="นามสกุล (ถ้ามี)"
+                      className="_ci-input"
+                      style={NAME_INPUT}
+                      autoComplete="family-name"
+                      disabled={submitting}
+                    />
+                    <p style={{ ...INPUT_SUB, marginTop: 6 }}>
+                      กรอกให้ตรงกับรายชื่อในระบบ ไม่ต้องใส่คำนำหน้าชื่อ — เครื่องนี้จะจำไว้ให้ครั้งถัดไป
+                    </p>
+                  </div>
+                )}
+
+                {/* OTP — typed in manual mode and on a course link whose session uses one */}
+                {showOtpField && (
                   <div style={{ marginBottom: 16 }}>
                     <label style={LABEL}>OTP</label>
                     <input
@@ -593,7 +779,7 @@ export default function CheckClient() {
                       maxLength={6}
                       value={manualOtp}
                       onChange={(e) => setManualOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      placeholder="รหัส 6 หลักจากหน้าจอ"
+                      placeholder={isCourseLink ? "รหัส 6 หลักจากอาจารย์" : "รหัส 6 หลักจากหน้าจอ"}
                       className="_ci-input"
                       style={{ ...INPUT_BASE, fontSize: 22, letterSpacing: 8, padding: "16px" }}
                       autoComplete="off"
@@ -622,10 +808,11 @@ export default function CheckClient() {
               <p style={rTitle("#3B6D11")}>Checked In ✓</p>
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
               {result?.checked_at && <p style={R_TIME}>{fmt(result.checked_at)}</p>}
-              {result?.distance_m !== undefined && (
+              {/* Record-only GPS never affects the result — don't surface it to the student. */}
+              {result?.gps_mode !== "record" && result?.distance_m !== undefined && (
                 <p style={R_DIST}>📍 ห่างจากห้องเรียน {result.distance_m} เมตร</p>
               )}
-              {result?.flagged && (
+              {result?.flagged && result.gps_mode !== "record" && (
                 <p style={{ ...R_SUB, fontSize: 12, color: "#854F0B", marginTop: 10 }}>
                   ระบบตรวจพบสัญญาณ GPS ที่ผิดปกติระหว่างเช็คชื่อ — กรุณาแจ้งอาจารย์ผู้สอนว่าระบบ GPS มีปัญหา
                 </p>
@@ -643,7 +830,7 @@ export default function CheckClient() {
               <p style={{ ...R_SUB, fontSize: 11, color: "#92400E", marginTop: 10 }}>
                 เช็คชื่อหลังเวลาที่กำหนด — ระบบบันทึกสถานะเป็น &quot;สาย&quot;
               </p>
-              {result?.flagged && (
+              {result?.flagged && result.gps_mode !== "record" && (
                 <p style={{ ...R_SUB, fontSize: 12, color: "#854F0B", marginTop: 6 }}>
                   ระบบตรวจพบสัญญาณ GPS ที่ผิดปกติระหว่างเช็คชื่อ — กรุณาแจ้งอาจารย์ผู้สอนว่าระบบ GPS มีปัญหา
                 </p>
@@ -750,6 +937,21 @@ export default function CheckClient() {
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
+
+/** Record-only GPS: location is collected if the phone gives it, but it never
+ *  blocks or changes the check-in — so no permission walkthrough, no red error. */
+function SoftGpsNote({ status }: { status: GpsStatus }) {
+  const text =
+    status === "loading" ? "กำลังขอตำแหน่ง (ไม่บังคับ)…"
+    : status === "ready" ? "📍 ได้ตำแหน่งแล้ว"
+    : "ไม่ได้ตำแหน่ง — ไม่เป็นไร เช็คชื่อได้ตามปกติ";
+  return (
+    <p style={{ fontSize: 11, color: "#9ca3af", margin: "0 0 16px", textAlign: "center" }}>
+      {text}
+    </p>
+  );
+}
+
 function GpsRow({ status, accuracy, showHelp, onToggleHelp, onRetry }: {
   status: GpsStatus;
   accuracy: number | null;

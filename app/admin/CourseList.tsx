@@ -96,10 +96,13 @@ export default function CourseList() {
   const todayEntryFor = (key: string): TeachingDay | null =>
     configs[key]?.teaching_schedule.find((t) => t.day === todayDow) ?? null;
 
-  /** Quick open needs a pinned classroom location + today being a teaching day. */
+  /** Quick open needs today to be a teaching day, plus a pinned classroom
+   *  location unless the course doesn't check GPS at all. */
+  const hasLocationFor = (cfg: SemesterConfig): boolean =>
+    cfg.gps_mode === "off" || (cfg.default_lat != null && cfg.default_lng != null);
   const canQuickOpen = (key: string): boolean => {
     const cfg = configs[key];
-    return !!cfg && !!todayEntryFor(key) && cfg.default_lat != null && cfg.default_lng != null;
+    return !!cfg && !!todayEntryFor(key) && hasLocationFor(cfg);
   };
 
   /** One-tap open using the semester config's defaults and pinned GPS location —
@@ -108,7 +111,7 @@ export default function CourseList() {
     const key = `${c.course_id}__${c.section}`;
     const cfg = configs[key];
     const td = todayEntryFor(key);
-    if (!cfg || !td || cfg.default_lat == null || cfg.default_lng == null) return;
+    if (!cfg || !td || !hasLocationFor(cfg)) return;
     setQuickOpening(key);
     setQuickError("");
     try {
@@ -120,12 +123,15 @@ export default function CourseList() {
           course_id: c.course_id,
           section: c.section,
           period: td.period,
-          lat: cfg.default_lat,
-          lng: cfg.default_lng,
+          lat: cfg.default_lat ?? 0,
+          lng: cfg.default_lng ?? 0,
           radius_m: cfg.default_gps_radius,
           otp_expire_min: cfg.default_otp_min,
           late_after_min: cfg.default_late_min,
-          late_enabled: true,
+          // Same check-in rules the auto-open scheduler applies for this course.
+          late_enabled: cfg.late_enabled !== false,
+          gps_mode: cfg.gps_mode ?? "enforce",
+          otp_enabled: cfg.otp_enabled !== false,
           date: todayLocalISO(),
           is_past_session: false,
           semester_start: cfg.semester_start,

@@ -111,7 +111,16 @@ export default function SetupClient() {
           otp_expire_min: cfg.default_otp_min,
           late_after_min: cfg.default_late_min,
         };
-        setSettings({ ...configDefaults, ...saved });
+        // Check-in rules are the course's policy (Semester Settings), not a
+        // per-device preference — always start from them; the teacher can still
+        // override them below for this one session.
+        setSettings({
+          ...configDefaults,
+          ...saved,
+          otp_enabled: cfg.otp_enabled !== false,
+          gps_mode: cfg.gps_mode ?? "enforce",
+          late_enabled: cfg.late_enabled !== false,
+        });
         setSemesterConfig(cfg); // triggers the date-sync effect below
       })
       .catch(() => { setSemesterConfig(null); setTimingMode("custom"); });
@@ -158,8 +167,11 @@ export default function SetupClient() {
 
   useEffect(() => { detectGps(); }, [detectGps]);
 
+  // A GPS-off session never measures distance, so the classroom location is moot.
+  const needsClassroomGps = !isPast && settings.gps_mode !== "off";
+
   const handleSubmit = () => {
-    if (!isPast && settings.warn_low_accuracy && gps.accuracy > 100 && !gps.error) {
+    if (needsClassroomGps && settings.warn_low_accuracy && gps.accuracy > 100 && !gps.error) {
       setShowGpsWarn(true);
       return;
     }
@@ -605,19 +617,53 @@ export default function SetupClient() {
           <p className="text-[11px]" style={{ color: "#185FA5" }}>Auto-filled from semester config</p>
         )}
         <div className="space-y-3">
-          <Toggle label="Enable GPS check" checked={settings.gps_enabled}
-            onChange={(v) => setSettings((s) => ({ ...s, gps_enabled: v }))} />
-          {!settings.gps_enabled && (
+          <Toggle label="Require OTP" checked={settings.otp_enabled}
+            onChange={(v) => setSettings((s) => ({ ...s, otp_enabled: v }))} />
+          {!settings.otp_enabled && (
             <p className="text-[11px] -mt-2" style={{ color: "#5F5E5A" }}>
-              สอนออนไลน์ — ข้ามการตรวจ GPS ทั้งหมด นักศึกษาเช็คชื่อผ่านได้จากทุกที่
+              ไม่ใช้ OTP — นักศึกษาเช็คชื่อผ่านลิงก์ประจำวิชา ด้วยชื่อ-นามสกุล + รหัสนักศึกษาที่ตรงกับรายชื่อ
             </p>
           )}
-          <div className={settings.gps_enabled ? "" : "opacity-40 pointer-events-none"}>
+          <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
+          <div className="space-y-1.5">
+            <label className="block text-[13px] text-gray-700">GPS Check</label>
+            <div className="flex gap-2">
+              {([
+                ["enforce", "Enforce"],
+                ["record", "Record only"],
+                ["off", "Off"],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setSettings((s) => ({ ...s, gps_mode: value }))}
+                  className="flex-1 rounded-lg text-[12px] font-medium transition-colors"
+                  style={{
+                    padding: "6px 0",
+                    border: settings.gps_mode === value ? "2px solid #185FA5" : "1px solid #d1d5db",
+                    backgroundColor: settings.gps_mode === value ? "#E6F1FB" : "white",
+                    color: settings.gps_mode === value ? "#185FA5" : "#374151",
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px]" style={{ color: "#5F5E5A" }}>
+              {settings.gps_mode === "enforce"
+                ? "อยู่นอกรัศมีหรือไม่มีตำแหน่ง = GPS Fail"
+                : settings.gps_mode === "record"
+                ? "เก็บตำแหน่งไว้ดูภายหลังเท่านั้น ไม่มีผลกับสถานะ"
+                : "สอนออนไลน์ — ไม่ขอตำแหน่งเลย นักศึกษาเช็คชื่อได้จากทุกที่"}
+            </p>
+          </div>
+          <div className={settings.gps_mode !== "off" ? "" : "opacity-40 pointer-events-none"}>
             <Slider label="GPS Radius" value={settings.radius_m} min={50} max={1000} step={10} unit="m"
               onChange={(v) => setSettings((s) => ({ ...s, radius_m: v }))} />
           </div>
           <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
-          <MinuteSlider label="OTP Expires After" value={settings.otp_expire_min} min={1} max={classDurationMin} unit="min"
+          <MinuteSlider label={settings.otp_enabled ? "OTP Expires After" : "Check-in Window"}
+            value={settings.otp_expire_min} min={1} max={classDurationMin} unit="min"
             onChange={(v) => setSettings((s) => ({ ...s, otp_expire_min: v }))} />
           <div className="h-px" style={{ backgroundColor: "rgba(0,0,0,0.08)" }} />
           <Toggle label="Enable late status" checked={settings.late_enabled}
@@ -637,7 +683,7 @@ export default function SetupClient() {
         </div>
       </div>
 
-      {!isPast && !gps.loading && !hasValidGps && (
+      {needsClassroomGps && !gps.loading && !hasValidGps && (
         <div className="rounded-lg px-4 py-3 text-[12px]" style={{ backgroundColor: "#FEF9EC", color: "#854F0B" }}>
           Please pick a classroom location on the map or refresh device GPS before opening a session.
         </div>
@@ -654,7 +700,7 @@ export default function SetupClient() {
         disabled={
           submitting ||
           !courseKey ||
-          (!isPast && (gps.loading || !hasValidGps))
+          (needsClassroomGps && (gps.loading || !hasValidGps))
         }
         className="btn-primary w-full py-3 text-[13px]"
       >
