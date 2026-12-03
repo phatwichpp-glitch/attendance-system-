@@ -34,22 +34,7 @@ import { recordTick } from "@/lib/scheduler-health";
 import { registerSession } from "@/lib/session-store";
 import { combinedCheckinPath } from "@/lib/checkin-rules";
 import { Course, Session, SemesterConfig, AcademicBlackout, TeachingDay } from "@/types";
-import Holidays from "date-holidays";
-
-const hd = new Holidays("TH");
-const holidayCache = new Map<number, Set<string>>();
-
-function isPublicHoliday(dateStr: string): boolean {
-  const year = parseInt(dateStr.slice(0, 4), 10);
-  if (!holidayCache.has(year)) {
-    const set = new Set<string>();
-    for (const h of hd.getHolidays(year)) {
-      if (h.type === "public") set.add(h.date.slice(0, 10));
-    }
-    holidayCache.set(year, set);
-  }
-  return holidayCache.get(year)!.has(dateStr);
-}
+import { isThaiPublicHoliday as isPublicHoliday } from "@/lib/thai-holidays";
 
 // Blackout ranges are admin-wide (academic_calendar sheet, not per-course), so
 // this is a plain string-range check against ISO "YYYY-MM-DD" dates — safe to
