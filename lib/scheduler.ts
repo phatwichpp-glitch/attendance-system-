@@ -25,7 +25,7 @@ import {
   markAdminTokenInvalid,
   markAdminTokenOk,
 } from "@/lib/token-registry";
-import { getBangkokNow, isWithinOpenWindow } from "@/lib/schedule-time";
+import { getBangkokNow, toMinutes } from "@/lib/schedule-time";
 import { getRedis } from "@/lib/redis";
 import { getWeekLabel } from "@/lib/week-utils";
 import { getPeriodLabel, addMinutes } from "@/lib/period-utils";
@@ -236,7 +236,21 @@ async function processCourseOpen(
   for (const td of todaysSchedule) {
     if (!td.start_time) continue; // can't schedule without a start time
     const effectiveStartTime = leadMin > 0 ? addMinutes(td.start_time, -leadMin) : td.start_time;
-    if (!isWithinOpenWindow(hhmm, effectiveStartTime, OPEN_WINDOW_TOLERANCE_MIN)) continue;
+
+    // Catch-up window: open at the scheduled time, or on any later tick while
+    // check-in would still be open. It used to be only OPEN_WINDOW_TOLERANCE_MIN
+    // (2 min) wide, so one missed or slow cron tick in those minutes meant the
+    // class never opened that day (reported 2026-12-03). minutesLate also shrinks
+    // the late/close allowances below, so a late open still closes on schedule.
+    const minutesLate = toMinutes(hhmm) - toMinutes(effectiveStartTime);
+    const checkinSpanMin = config.default_otp_min + leadMin;
+    if (minutesLate < 0 || minutesLate >= checkinSpanMin) continue;
+
+    // Opened once for this occurrence already (and since deleted, e.g. a cancelled
+    // class)? Don't bring it back on the next tick of the wider window.
+    const redis = getRedis();
+    const openedKey = `attendance:autoopened:${spreadsheetId}:${course.course_id}:${course.section}:${dateStr}:${td.period}`;
+    if (redis && (await redis.get(openedKey))) continue;
 
     // Idempotency — but scoped to this occurrence, not the whole day, so teachers can
     // re-run a class (or a test) later the same day. Skip only when a same-period session
@@ -284,7 +298,8 @@ async function processCourseOpen(
     // in exactly at the official start time would already have burned `leadMin`
     // minutes of their "on time" allowance, and OTP would expire that much
     // sooner than the admin configured. Padding both by leadMin keeps them
-    // anchored to the real class start regardless of how early the session opened.
+    // anchored to the real class start regardless of how early the session opened;
+    // subtracting minutesLate does the same for a catch-up open after a missed tick.
     const result = await openSessionForCourse(accessToken, spreadsheetId, {
       course_id: course.course_id,
       section: course.section,
@@ -292,8 +307,8 @@ async function processCourseOpen(
       lat: config.default_lat ?? 0,
       lng: config.default_lng ?? 0,
       radius_m: config.default_gps_radius,
-      late_after_min: config.default_late_min + leadMin,
-      otp_expire_min: config.default_otp_min + leadMin,
+      late_after_min: Math.max(0, config.default_late_min + leadMin - minutesLate),
+      otp_expire_min: checkinSpanMin - minutesLate,
       late_enabled: config.late_enabled !== false,
       gps_mode: config.gps_mode ?? "enforce",
       otp_enabled: config.otp_enabled !== false,
@@ -306,7 +321,11 @@ async function processCourseOpen(
       end_time: td.end_time,
     });
 
-    console.log(`[scheduler] auto-opened ${course.course_id}/${course.section} period ${td.period} on ${dateStr} (lead=${leadMin}min)`);
+    if (redis) await redis.set(openedKey, result.session.session_id, { ex: 36 * 3600 });
+    console.log(
+      `[scheduler] auto-opened ${course.course_id}/${course.section} period ${td.period} on ${dateStr} (lead=${leadMin}min` +
+      (minutesLate > 0 ? `, caught up ${minutesLate}min late` : "") + ")"
+    );
 
     try {
       const periodNum = parseInt(td.period, 10);
@@ -323,7 +342,7 @@ async function processCourseOpen(
       // Absolute clock time, not "expires in N minutes" — the message can arrive
       // up to `leadMin` minutes before class starts, so a relative countdown read
       // at message-open time would understate how long check-in actually stays open.
-      const otpExpiresAtMs = new Date(result.session.opened_at).getTime() + (config.default_otp_min + leadMin) * 60_000;
+      const otpExpiresAtMs = new Date(result.session.opened_at).getTime() + result.session.otp_expire_min * 60_000;
       const otpExpiresClock = new Date(otpExpiresAtMs).toLocaleTimeString("th-TH", {
         timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit",
       });

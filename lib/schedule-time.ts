@@ -40,7 +40,7 @@ export function getBangkokNow(at: Date = new Date()): BangkokNow {
   };
 }
 
-function toMinutes(hhmm: string): number {
+export function toMinutes(hhmm: string): number {
   const [h, m] = hhmm.split(":").map(Number);
   return h * 60 + m;
 }
