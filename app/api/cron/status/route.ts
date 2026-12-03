@@ -9,12 +9,15 @@ import { getSchedulerStatus } from "@/lib/scheduler-health";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const { lastTickAt, stale } = await getSchedulerStatus();
+  const { lastTickAt, stale, inSchedule } = await getSchedulerStatus();
   return NextResponse.json(
     {
       lastTickAt: lastTickAt ? new Date(lastTickAt).toISOString() : null,
       ageSeconds: lastTickAt ? Math.round((Date.now() - lastTickAt) / 1000) : null,
       stale,
+      // false = outside the cron's configured hours (06:00–20:59 Mon–Fri, Bangkok) —
+      // no ticks are expected then, so an old lastTickAt is normal.
+      inSchedule,
     },
     { headers: { "Cache-Control": "no-store" } }
   );
