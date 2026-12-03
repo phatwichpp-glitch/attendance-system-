@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback } from "react";
 import Spinner from "@/components/Spinner";
 import Toggle from "@/components/Toggle";
 import ResendGuideModal from "./ResendGuideModal";
+import { EMAIL_NOTIFICATIONS_ENABLED } from "@/lib/features";
 
 interface Prefs {
   email_notify: boolean;
@@ -226,109 +227,112 @@ export default function NotificationsClient() {
         </div>
       )}
 
-      <div className="card space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="font-medium text-gray-900">อีเมล</h2>
-          <button
-            onClick={() => setShowGuide(true)}
-            className="btn-outline text-[12px] shrink-0"
-            style={{ minHeight: 30, padding: "5px 10px" }}
-          >
-            วิธีสมัครและตั้งค่า Resend
-          </button>
-        </div>
-
-        <Toggle
-          label="แจ้งเตือนทางอีเมล"
-          checked={prefs.email_notify}
-          disabled={!prefs.resend_configured}
-          onChange={(v) => save({ email_notify: v })}
-        />
-
-        {!prefs.resend_configured ? (
-          <div className="space-y-2">
-            <p className="text-[12px]" style={{ color: "#5F5E5A" }}>
-              ต้องมี Resend API Key ของตัวเองก่อนถึงจะเปิดใช้งานได้ — กด &quot;วิธีสมัครและตั้งค่า Resend&quot;
-              ด้านบนถ้ายังไม่เคยทำ แล้ววาง API Key ที่ได้ลงในช่องนี้
-            </p>
-            <div className="flex gap-2">
-              <input
-                type={showApiKey ? "text" : "password"}
-                className="input text-[13px] flex-1 font-mono"
-                value={apiKeyDraft}
-                onChange={(e) => setApiKeyDraft(e.target.value)}
-                placeholder="re_xxxxxxxxxxxxxxxxxxxxxxxx"
-              />
-              <label className="flex items-center gap-1 text-[11px] shrink-0" style={{ color: "#5F5E5A" }}>
-                <input type="checkbox" checked={showApiKey} onChange={(e) => setShowApiKey(e.target.checked)} />
-                แสดง
-              </label>
-              <button
-                onClick={saveApiKey}
-                disabled={savingKey || !apiKeyDraft.trim()}
-                className="btn-primary text-[13px] px-3 shrink-0"
-                style={{ minHeight: 36 }}
-              >
-                {savingKey && <Spinner className="h-4 w-4" />} บันทึก
-              </button>
-            </div>
-            {keyError && <p className="text-[11px]" style={{ color: "#A32D2D" }}>{keyError}</p>}
+      {/* Email channel is switched off globally — see lib/features.ts */}
+      {EMAIL_NOTIFICATIONS_ENABLED && (
+        <div className="card space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="font-medium text-gray-900">อีเมล</h2>
+            <button
+              onClick={() => setShowGuide(true)}
+              className="btn-outline text-[12px] shrink-0"
+              style={{ minHeight: 30, padding: "5px 10px" }}
+            >
+              วิธีสมัครและตั้งค่า Resend
+            </button>
           </div>
-        ) : (
-          <>
-            <div>
-              <label className="block text-[12px] text-gray-500 mb-1">ส่งไปที่อีเมล</label>
+
+          <Toggle
+            label="แจ้งเตือนทางอีเมล"
+            checked={prefs.email_notify}
+            disabled={!prefs.resend_configured}
+            onChange={(v) => save({ email_notify: v })}
+          />
+
+          {!prefs.resend_configured ? (
+            <div className="space-y-2">
+              <p className="text-[12px]" style={{ color: "#5F5E5A" }}>
+                ต้องมี Resend API Key ของตัวเองก่อนถึงจะเปิดใช้งานได้ — กด &quot;วิธีสมัครและตั้งค่า Resend&quot;
+                ด้านบนถ้ายังไม่เคยทำ แล้ววาง API Key ที่ได้ลงในช่องนี้
+              </p>
               <div className="flex gap-2">
                 <input
-                  type="email"
-                  className="input text-[13px] flex-1"
-                  value={emailDraft}
-                  onChange={(e) => setEmailDraft(e.target.value)}
-                  placeholder="you@example.com"
+                  type={showApiKey ? "text" : "password"}
+                  className="input text-[13px] flex-1 font-mono"
+                  value={apiKeyDraft}
+                  onChange={(e) => setApiKeyDraft(e.target.value)}
+                  placeholder="re_xxxxxxxxxxxxxxxxxxxxxxxx"
                 />
+                <label className="flex items-center gap-1 text-[11px] shrink-0" style={{ color: "#5F5E5A" }}>
+                  <input type="checkbox" checked={showApiKey} onChange={(e) => setShowApiKey(e.target.checked)} />
+                  แสดง
+                </label>
                 <button
-                  onClick={saveEmailDraft}
-                  disabled={saving || emailDraft.trim() === prefs.notify_email}
-                  className="btn-outline text-[13px] px-3"
+                  onClick={saveApiKey}
+                  disabled={savingKey || !apiKeyDraft.trim()}
+                  className="btn-primary text-[13px] px-3 shrink-0"
                   style={{ minHeight: 36 }}
                 >
-                  บันทึก
+                  {savingKey && <Spinner className="h-4 w-4" />} บันทึก
                 </button>
               </div>
-              {emailSaved && (
-                <p className="text-[11px] mt-1" style={{ color: "#3B6D11" }}>บันทึกแล้ว ✓</p>
+              {keyError && <p className="text-[11px]" style={{ color: "#A32D2D" }}>{keyError}</p>}
+            </div>
+          ) : (
+            <>
+              <div>
+                <label className="block text-[12px] text-gray-500 mb-1">ส่งไปที่อีเมล</label>
+                <div className="flex gap-2">
+                  <input
+                    type="email"
+                    className="input text-[13px] flex-1"
+                    value={emailDraft}
+                    onChange={(e) => setEmailDraft(e.target.value)}
+                    placeholder="you@example.com"
+                  />
+                  <button
+                    onClick={saveEmailDraft}
+                    disabled={saving || emailDraft.trim() === prefs.notify_email}
+                    className="btn-outline text-[13px] px-3"
+                    style={{ minHeight: 36 }}
+                  >
+                    บันทึก
+                  </button>
+                </div>
+                {emailSaved && (
+                  <p className="text-[11px] mt-1" style={{ color: "#3B6D11" }}>บันทึกแล้ว ✓</p>
+                )}
+                <p className="text-[11px] mt-1" style={{ color: "#9ca3af" }}>
+                  ต้องตรงกับอีเมลที่ใช้สมัคร Resend เท่านั้น — บัญชี Resend แบบไม่ verify domain ส่งได้เฉพาะหาอีเมล
+                  เจ้าของบัญชีเอง (ค่าเริ่มต้นคืออีเมลที่ใช้ล็อกอิน)
+                </p>
+              </div>
+              <div className="flex items-center gap-3 flex-wrap">
+                <button
+                  onClick={sendTestEmail}
+                  disabled={testingEmail}
+                  className="btn-outline text-[13px]"
+                  style={{ minHeight: 36 }}
+                >
+                  {testingEmail && <Spinner className="h-4 w-4" />} ส่งอีเมลทดสอบ
+                </button>
+                <button
+                  onClick={clearApiKey}
+                  disabled={savingKey}
+                  className="text-[12px] underline"
+                  style={{ background: "none", border: "none", cursor: "pointer", color: "#A32D2D" }}
+                >
+                  ลบ API Key
+                </button>
+              </div>
+              {testResult && (
+                <p className="text-[11px]" style={{ color: testResult.ok ? "#3B6D11" : "#A32D2D" }}>
+                  {testResult.message}
+                </p>
               )}
-              <p className="text-[11px] mt-1" style={{ color: "#9ca3af" }}>
-                ต้องตรงกับอีเมลที่ใช้สมัคร Resend เท่านั้น — บัญชี Resend แบบไม่ verify domain ส่งได้เฉพาะหาอีเมล
-                เจ้าของบัญชีเอง (ค่าเริ่มต้นคืออีเมลที่ใช้ล็อกอิน)
-              </p>
-            </div>
-            <div className="flex items-center gap-3 flex-wrap">
-              <button
-                onClick={sendTestEmail}
-                disabled={testingEmail}
-                className="btn-outline text-[13px]"
-                style={{ minHeight: 36 }}
-              >
-                {testingEmail && <Spinner className="h-4 w-4" />} ส่งอีเมลทดสอบ
-              </button>
-              <button
-                onClick={clearApiKey}
-                disabled={savingKey}
-                className="text-[12px] underline"
-                style={{ background: "none", border: "none", cursor: "pointer", color: "#A32D2D" }}
-              >
-                ลบ API Key
-              </button>
-            </div>
-            {testResult && (
-              <p className="text-[11px]" style={{ color: testResult.ok ? "#3B6D11" : "#A32D2D" }}>
-                {testResult.message}
-              </p>
-            )}
-          </>
-        )}
-      </div>
+            </>
+          )}
+        </div>
+      )}
 
       <div className="card space-y-3">
         <h2 className="font-medium text-gray-900">LINE</h2>

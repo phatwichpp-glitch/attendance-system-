@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { getAdminTokenStatus, getNotificationPrefs } from "@/lib/token-registry";
 import { getSchedulerStatus } from "@/lib/scheduler-health";
+import { visibleNotifyStatus } from "@/lib/features";
 
 // Deliberately does not require session.access_token like every other /api/sheets/*
 // route — this must keep working in exactly the scenario it's designed to detect
@@ -17,6 +18,8 @@ export async function GET() {
   const { stale: schedulerStale } = await getSchedulerStatus();
   // Surfaced on the Courses-page banner so a failing auto-open notification (email/LINE)
   // doesn't stay invisible until the admin thinks to check /admin/notifications.
-  const { last_notify_error: notifyError, last_notify_at: notifyErrorAt } = await getNotificationPrefs(session.user.email);
+  const prefs = await getNotificationPrefs(session.user.email);
+  // Hide errors from a switched-off channel (lib/features.ts), e.g. a stale email error.
+  const { error: notifyError, at: notifyErrorAt } = visibleNotifyStatus(prefs.last_notify_error, prefs.last_notify_at);
   return NextResponse.json({ status, schedulerStale, notifyError, notifyErrorAt });
 }

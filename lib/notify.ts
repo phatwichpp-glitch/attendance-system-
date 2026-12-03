@@ -5,12 +5,15 @@
 import { getNotifyTargets, getNotificationPrefs, recordNotifyResult } from "@/lib/token-registry";
 import { sendEmail } from "@/lib/email-notify";
 import { sendLineMessage, isLineConfigured } from "@/lib/line-notify";
+import { EMAIL_NOTIFICATIONS_ENABLED } from "@/lib/features";
 
 export async function notifyAdminOnOpen(email: string, subject: string, message: string): Promise<void> {
   const targets = await getNotifyTargets(email);
   const errors: string[] = [];
+  // Email channel switched off globally (lib/features.ts) — an admin's saved toggle is ignored.
+  const emailOn = EMAIL_NOTIFICATIONS_ENABLED && targets.email_enabled;
 
-  if (targets.email_enabled) {
+  if (emailOn) {
     if (targets.notify_email && targets.resend_api_key) {
       try {
         const html = `<pre style="font-family: inherit; white-space: pre-wrap; font-size: 14px;">${escapeHtml(message)}</pre>`;
@@ -46,7 +49,7 @@ export async function notifyAdminOnOpen(email: string, subject: string, message:
   // enabled-but-misconfigured (e.g. toggle on, LINE never actually linked) collapses
   // to the same "nothing attempted" state as the channel being off, and the failure
   // never shows up on /admin/notifications.
-  if (targets.email_enabled || targets.line_enabled) {
+  if (emailOn || targets.line_enabled) {
     const newError = errors.length > 0 ? errors.join(" / ") : null;
     try {
       // Read the previous outcome before overwriting it, so the developer alert

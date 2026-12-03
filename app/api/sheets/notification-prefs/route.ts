@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { getNotificationPrefs, setNotificationPrefs, setResendApiKey, unlinkLine } from "@/lib/token-registry";
 import { isLineConfigured } from "@/lib/line-notify";
+import { EMAIL_NOTIFICATIONS_ENABLED, visibleNotifyStatus } from "@/lib/features";
 
 export async function GET() {
   const session = await auth();
@@ -9,8 +10,12 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const prefs = await getNotificationPrefs(session.user.email);
+  const last = visibleNotifyStatus(prefs.last_notify_error, prefs.last_notify_at);
   return NextResponse.json({
     ...prefs,
+    last_notify_error: last.error,
+    last_notify_at: last.at,
+    email_available: EMAIL_NOTIFICATIONS_ENABLED,
     line_available: isLineConfigured(),
     // Prefs are per Google account — showing which one helps a teacher who linked
     // LINE under a different account before (2026-12-03) see why it isn't linked here.
