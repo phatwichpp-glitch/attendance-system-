@@ -14,6 +14,11 @@ const EXTRA_HOLIDAYS: { date: string; name: string }[] = [
   { date: "2026-12-07", name: "Substitution Day (Father's Day / National Day)" },
   // Special holiday for the royal cremation of Queen Sirikit — cabinet resolution 10 Nov 2569.
   { date: "2026-12-16", name: "Special Holiday (Royal Cremation Ceremony)" },
+  // Substitution for Sun 21 Feb 2570 (Makha Bucha). Bank of Thailand announcement
+  // 37/2569; the 2570 government list wasn't out yet — applied early on the admin's
+  // decision (3 Dec 2569) since it falls inside semester 2/2569. Re-check against the
+  // cabinet's list when it's published.
+  { date: "2027-02-22", name: "Substitution Day (Makha Bucha)" },
 ];
 
 // รอยืนยันวันหยุดราชการ — NOT applied yet. Dates date-holidays lacks for 2570 (2027),
@@ -23,10 +28,9 @@ const EXTRA_HOLIDAYS: { date: string; name: string }[] = [
 // 3 Dec 2569. Move an entry up into EXTRA_HOLIDAYS once the government list confirms
 // it. Deliberately absent: Mon 3 May 2570 (substitution for Labour Day) — Labour Day
 // is a private-sector/bank holiday; government offices and public universities work.
-// (Teachers who need one of these skipped now can add it as a blackout range — e.g.
-// 22 Feb 2570 is in อ.ธนพร's setup file.)
+// (Teachers who need one of these skipped now can add it as a blackout range in the
+// Calendar menu.)
 export const PENDING_OFFICIAL_HOLIDAYS: { date: string; name: string }[] = [
-  { date: "2027-02-22", name: "Substitution Day (Makha Bucha, Sun 21 Feb)" },
   { date: "2027-05-20", name: "Visakha Bucha Day" },
   { date: "2027-07-19", name: "Substitution Day (Asanha Bucha, Sun 18 Jul)" }, // some calendars say Tue 20 Jul for government
   { date: "2027-10-25", name: "Substitution Day (Chulalongkorn Day, Sat 23 Oct)" },
