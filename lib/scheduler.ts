@@ -143,12 +143,24 @@ async function runTick(): Promise<void> {
   }
 }
 
+// Logs name an admin without spelling out their address.
+const maskEmail = (email: string) => email.replace(/^(.).*?(@.*)$/, "$1***$2");
+
 async function processAdmin(email: string): Promise<void> {
+  const who = maskEmail(email);
   const status = await getAdminTokenStatus(email);
-  if (status === "invalid") return; // already flagged; don't hammer a known-dead token
+  if (status === "invalid") {
+    // already flagged; don't hammer a known-dead token — but say so, or every
+    // one of this admin's classes silently never opens (2026-12-03).
+    console.warn(`[scheduler] skip admin ${who} — token marked invalid, needs a fresh sign-in`);
+    return;
+  }
 
   const storedRefreshToken = await getAdminRefreshToken(email);
-  if (!storedRefreshToken) return;
+  if (!storedRefreshToken) {
+    console.warn(`[scheduler] skip admin ${who} — no stored refresh token`);
+    return;
+  }
 
   let accessToken: string;
   try {
@@ -160,7 +172,9 @@ async function processAdmin(email: string): Promise<void> {
       await markAdminTokenOk(email);
     }
   } catch (e) {
-    await markAdminTokenInvalid(email, e instanceof Error ? e.message : String(e));
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn(`[scheduler] skip admin ${who} — token refresh failed: ${msg}`);
+    await markAdminTokenInvalid(email, msg);
     return; // this admin's courses are skipped this tick; banner covers the UX
   }
 
@@ -186,6 +200,28 @@ async function processAdmin(email: string): Promise<void> {
   };
 
   const { dayOfWeek, hhmm, dateStr } = getBangkokNow();
+
+  // One trace line per admin per tick, only while one of their auto-open classes
+  // is inside its open window — enough to tell "never reached / skipped / opened"
+  // apart in the logs without logging every idle minute.
+  const trace: string[] = [];
+  for (const course of courses) {
+    const cfg = await loadConfig(course);
+    if (!cfg?.auto_open_enabled) continue;
+    const lead = cfg.auto_open_lead_min ?? 0;
+    for (const td of cfg.teaching_schedule) {
+      if (td.day !== dayOfWeek || !td.start_time) continue;
+      const late = toMinutes(hhmm) - (toMinutes(td.start_time) - lead);
+      if (late >= 0 && late < cfg.default_otp_min + lead) {
+        trace.push(`${course.course_id}/${course.section}@${td.start_time}+${late}m`);
+      }
+    }
+  }
+  if (trace.length > 0) {
+    const flags = [isPublicHoliday(dateStr) && "public-holiday", isBlackoutDate(dateStr, blackouts) && "blackout"]
+      .filter(Boolean).join(",");
+    console.log(`[scheduler] admin ${who} ${dateStr} ${hhmm} in window: ${trace.join(" ")}${flags ? ` (skipped: ${flags})` : ""}`);
+  }
 
   for (const course of courses) {
     try {
