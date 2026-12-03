@@ -16,10 +16,10 @@ import {
   markAbsentStudents,
 } from "@/lib/sheets";
 import { openSessionForCourse } from "@/lib/session-open";
-import { refreshGoogleAccessToken } from "@/lib/google-token";
+import { GoogleTokenRefreshError, refreshGoogleAccessToken } from "@/lib/google-token";
 import {
   listKnownAdminEmails,
-  getAdminTokenStatus,
+  getAdminTokenHealth,
   getAdminRefreshToken,
   saveAdminRefreshToken,
   markAdminTokenInvalid,
@@ -60,6 +60,7 @@ function isBlackoutDate(dateStr: string, blackouts: AcademicBlackout[]): boolean
 
 const TICK_INTERVAL_MS = 60_000;
 const OPEN_WINDOW_TOLERANCE_MIN = 2; // a tick can be up to 2 min "late" and still catch the open
+const INVALID_RETRY_MIN = 30;        // how often a token marked invalid is tried again
 
 // Held (not released) until just under the tick interval, so duplicate triggers within
 // the same minute — two cron hits, or cron + a second instance — collapse into one run.
@@ -148,12 +149,18 @@ const maskEmail = (email: string) => email.replace(/^(.).*?(@.*)$/, "$1***$2");
 
 async function processAdmin(email: string): Promise<void> {
   const who = maskEmail(email);
-  const status = await getAdminTokenStatus(email);
-  if (status === "invalid") {
-    // already flagged; don't hammer a known-dead token — but say so, or every
-    // one of this admin's classes silently never opens (2026-12-03).
-    console.warn(`[scheduler] skip admin ${who} — token marked invalid, needs a fresh sign-in`);
-    return;
+  const health = await getAdminTokenHealth(email);
+  if (health.status === "invalid") {
+    // Don't hammer a dead token every minute, but don't give up on it forever
+    // either: until 2026-12-03 any one failed refresh (even a network blip) was
+    // final, which silently disabled auto-open for every admin at once. Retry
+    // every INVALID_RETRY_MIN; a token that works again is marked ok below.
+    const since = health.lastErrorAt ? Date.now() - new Date(health.lastErrorAt).getTime() : Infinity;
+    if (since < INVALID_RETRY_MIN * 60_000) {
+      console.warn(`[scheduler] skip admin ${who} — token marked invalid (${health.lastError ?? "?"}), retry in ${Math.ceil((INVALID_RETRY_MIN * 60_000 - since) / 60_000)}m`);
+      return;
+    }
+    console.log(`[scheduler] admin ${who} — retrying token marked invalid (${health.lastError ?? "?"})`);
   }
 
   const storedRefreshToken = await getAdminRefreshToken(email);
@@ -173,8 +180,15 @@ async function processAdmin(email: string): Promise<void> {
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    console.warn(`[scheduler] skip admin ${who} — token refresh failed: ${msg}`);
-    await markAdminTokenInvalid(email, msg);
+    if (e instanceof GoogleTokenRefreshError && e.permanent) {
+      // Google says the token is revoked/expired — only a fresh sign-in fixes it.
+      console.warn(`[scheduler] skip admin ${who} — token refresh rejected: ${msg}`);
+      await markAdminTokenInvalid(email, msg);
+    } else {
+      // Transient (network, timeout, Google 5xx) or server config — not this
+      // token's fault. Leave its status alone and try again next tick.
+      console.error(`[scheduler] admin ${who} — token refresh failed, will retry next tick: ${msg}`);
+    }
     return; // this admin's courses are skipped this tick; banner covers the UX
   }
 

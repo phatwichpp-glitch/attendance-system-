@@ -198,6 +198,19 @@ export async function markAdminTokenOk(email: string): Promise<void> {
   });
 }
 
+/** Status plus when it last failed — lets the scheduler re-try an "invalid"
+ *  token now and then instead of never (a transient failure must not be final). */
+export async function getAdminTokenHealth(
+  email: string
+): Promise<{ status: TokenStatus | "unknown"; lastErrorAt: string | null; lastError: string | null }> {
+  const entry = await loadEntry(normalizeEmail(email));
+  return {
+    status: entry?.status ?? "unknown",
+    lastErrorAt: entry?.last_error_at ?? null,
+    lastError: entry?.last_error ?? null,
+  };
+}
+
 export async function getAdminTokenStatus(email: string): Promise<TokenStatus | "unknown"> {
   const entry = await loadEntry(normalizeEmail(email));
   return entry?.status ?? "unknown";
