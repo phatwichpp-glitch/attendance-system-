@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   getSessionById,
+  getAllSessions,
   getStudents,
   getStudentEnrollments,
   getAttendanceForSession,
   addAttendance,
   appendAuditLog,
 } from "@/lib/sheets";
-import { lookupSession, lookupByOTP, lookupByCourse } from "@/lib/session-store";
+import { lookupSession, lookupAllByOTP, lookupByCourse } from "@/lib/session-store";
 import { calculateDistance } from "@/lib/haversine";
 import {
   CourseIndexEntry,
@@ -216,12 +217,35 @@ export async function POST(req: NextRequest) {
       session_id = chosen.sessionId;
       spreadsheetId = chosen.spreadsheetId;
       accessToken = chosen.accessToken;
-    } else if (otp) {
-      const byOtp = await lookupByOTP(otp);
-      if (byOtp) {
-        session_id = byOtp.sessionId;
-        spreadsheetId = byOtp.spreadsheetId;
-        accessToken = byOtp.accessToken;
+    } else if (typeof otp === "string" && otp) {
+      const candidates = await lookupAllByOTP(otp);
+      let chosen: (typeof candidates)[number] | undefined = candidates[0];
+      if (candidates.length > 1 && typeof student_id === "string" && /^\d{9}$/.test(student_id)) {
+        // One OTP shared by a combined class's sections: pick the session whose
+        // course+section this student is enrolled in — one sessions read and one
+        // roster read per spreadsheet (normally just one spreadsheet).
+        chosen = undefined;
+        const bySheet = new Map<string, typeof candidates>();
+        for (const c of candidates) bySheet.set(c.spreadsheetId, [...(bySheet.get(c.spreadsheetId) ?? []), c]);
+        for (const [sheetId, group] of bySheet) {
+          const [sessions, enrolled] = await Promise.all([
+            getAllSessions(group[0].accessToken, sheetId),
+            getStudentEnrollments(group[0].accessToken, sheetId, student_id),
+          ]);
+          const match = group.find((c) => {
+            const s = sessions.find((x) => x.session_id === c.sessionId);
+            return !!s && enrolled.some((e) => e.course_id === s.course_id && e.section === s.section);
+          });
+          if (match) { chosen = match; break; }
+        }
+        if (!chosen) {
+          return NextResponse.json({ error: "not_found" }, { status: 404 });
+        }
+      }
+      if (chosen) {
+        session_id = chosen.sessionId;
+        spreadsheetId = chosen.spreadsheetId;
+        accessToken = chosen.accessToken;
       }
     }
 

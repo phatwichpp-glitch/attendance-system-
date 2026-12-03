@@ -24,6 +24,9 @@ export interface OpenSessionInput {
   gps_enabled?: boolean;   // legacy on/off — used only when gps_mode is absent
   gps_mode?: GpsMode;
   otp_enabled?: boolean;   // false = no OTP, check in via the course link with name + ID
+  // Reuse this OTP instead of generating one — the scheduler gives classes of one
+  // teacher that start together (a combined class) a single code for the board.
+  otp?: string;
   otp_expire_min: number | string;
   week_number?: number;
   week_label?: string;
@@ -107,6 +110,9 @@ export async function openSessionForCourse(
   const parsedRadius = parseInt(String(radius_m), 10);
   const parsedLateAfter = parseInt(String(late_after_min), 10);
   const parsedOtpExpire = parseInt(String(otp_expire_min), 10);
+  // A preset OTP must look like one we'd generate (the manual route passes its
+  // request body straight through, so this is untrusted input there).
+  const presetOtp = typeof input.otp === "string" && /^\d{6}$/.test(input.otp) ? input.otp : undefined;
   // Untrusted request body on the manual path — only accept a known mode.
   const gpsMode: GpsMode = parseGpsMode(rawGpsMode) ?? (gps_enabled === false ? "off" : "enforce");
   const rules = {
@@ -164,7 +170,7 @@ export async function openSessionForCourse(
       section,
       period: String(periodNum),
       date: today,
-      otp: generateOTP(),
+      otp: presetOtp ?? generateOTP(),
       lat: is_past_session ? 0 : parsedLat,
       lng: is_past_session ? 0 : parsedLng,
       radius_m: parsedRadius,
@@ -218,7 +224,7 @@ export async function openSessionForCourse(
     section,
     period: String(periodNum),
     date: today,
-    otp: generateOTP(),
+    otp: presetOtp ?? generateOTP(),
     lat: is_past_session ? 0 : parsedLat,
     lng: is_past_session ? 0 : parsedLng,
     radius_m: parsedRadius,

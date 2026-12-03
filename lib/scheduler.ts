@@ -32,8 +32,8 @@ import { getPeriodLabel, addMinutes } from "@/lib/period-utils";
 import { notifyAdminOnOpen } from "@/lib/notify";
 import { recordTick } from "@/lib/scheduler-health";
 import { registerSession } from "@/lib/session-store";
-import { courseCheckinPath } from "@/lib/checkin-rules";
-import { Course, Session, SemesterConfig, AcademicBlackout } from "@/types";
+import { combinedCheckinPath } from "@/lib/checkin-rules";
+import { Course, Session, SemesterConfig, AcademicBlackout, TeachingDay } from "@/types";
 import Holidays from "date-holidays";
 
 const hd = new Holidays("TH");
@@ -237,15 +237,17 @@ async function processAdmin(email: string): Promise<void> {
     console.log(`[scheduler] admin ${who} ${dateStr} ${hhmm} in window: ${trace.join(" ")}${flags ? ` (skipped: ${flags})` : ""}`);
   }
 
+  const tick: OpenTickState = { otpByStart: new Map(), opened: [] };
   for (const course of courses) {
     try {
       const config = await loadConfig(course);
       if (!config?.auto_open_enabled) continue;
-      await processCourseOpen(accessToken, spreadsheetId, email, course, config, allSessions, dayOfWeek, hhmm, dateStr, blackouts);
+      await processCourseOpen(accessToken, spreadsheetId, course, config, allSessions, dayOfWeek, hhmm, dateStr, blackouts, tick);
     } catch (e) {
       console.error(`[scheduler] course ${course.course_id}/${course.section} open-check failed`, e);
     }
   }
+  await notifyOpenedGroups(email, tick.opened);
 
   // Unlike the open pass above, auto-close runs for every course regardless of
   // auto_open_enabled — a manually-opened session's own client-side auto-close
@@ -261,17 +263,101 @@ async function processAdmin(email: string): Promise<void> {
   }
 }
 
+// Per-admin state for one tick's open pass.
+interface OpenedClass {
+  course: Course;
+  td: TeachingDay;
+  leadMin: number;
+  session: Session;
+  spreadsheetId: string;
+}
+interface OpenTickState {
+  // `${date}|${start_time}` → the OTP already in use for classes starting then.
+  otpByStart: Map<string, string>;
+  opened: OpenedClass[];
+}
+
+/**
+ * One teacher can't teach two rooms at once, so classes of the same admin that
+ * start at the same time are one combined class (e.g. two sections + another
+ * course in one room). They share a single OTP — otherwise the teacher had to
+ * write three codes on the board (2026-12-03). Reuses the code of a session
+ * already open for that start time (opened earlier this tick, or on a previous
+ * tick / manually), else lets openSessionForCourse generate a new one.
+ */
+function sharedOtpFor(
+  tick: OpenTickState,
+  allSessions: Session[],
+  dateStr: string,
+  startTime: string
+): string | undefined {
+  const key = `${dateStr}|${startTime}`;
+  return tick.otpByStart.get(key) ?? allSessions.find((s) =>
+    s.date === dateStr && s.start_time === startTime &&
+    !!s.opened_at && !s.closed_at && s.otp_enabled !== false && /^\d{6}$/.test(s.otp)
+  )?.otp;
+}
+
+/** One message per group of classes opened together (same start time + same OTP
+ *  rule), listing every course, instead of one near-identical message per course. */
+async function notifyOpenedGroups(email: string, opened: OpenedClass[]): Promise<void> {
+  const groups = new Map<string, OpenedClass[]>();
+  for (const o of opened) {
+    const key = `${o.session.date}|${o.td.start_time}|${o.session.otp_enabled === false ? "no-otp" : o.session.otp}`;
+    groups.set(key, [...(groups.get(key) ?? []), o]);
+  }
+  for (const group of groups.values()) {
+    const first = group[0];
+    try {
+      const periodLabel = getPeriodLabel(parseInt(first.td.period, 10), first.td.period_end, first.td.start_time, first.td.end_time);
+      const otpOff = first.session.otp_enabled === false;
+      const baseUrl = process.env.NEXTAUTH_URL;
+      // No-OTP classes get the stable course link (the one students already have
+      // pinned); OTP classes keep the generic manual-entry page.
+      const checkUrl = baseUrl
+        ? otpOff
+          ? `${baseUrl}${combinedCheckinPath(first.spreadsheetId, group.map((g) => ({ course_id: g.course.course_id, section: g.course.section })))}`
+          : `${baseUrl}/check`
+        : undefined;
+      // Absolute clock time, not "expires in N minutes" — the message can arrive
+      // up to `leadMin` minutes before class starts, so a relative countdown read
+      // at message-open time would understate how long check-in actually stays open.
+      const closesAtMs = new Date(first.session.opened_at).getTime() + first.session.otp_expire_min * 60_000;
+      const closesClock = new Date(closesAtMs).toLocaleTimeString("th-TH", {
+        timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit",
+      });
+      const courseLines = group.map((g) => `${g.course.title} (${g.course.course_id}) Sec.${g.course.section}`);
+      const message = [
+        group.length > 1
+          ? `เปิดคาบเรียนอัตโนมัติแล้ว (${group.length} วิชา):\n${courseLines.map((l) => `• ${l}`).join("\n")}`
+          : `เปิดคาบเรียนอัตโนมัติแล้ว: ${courseLines[0]}`,
+        `${periodLabel} · ${first.session.date}${first.leadMin > 0 ? ` (เปิดล่วงหน้า ${first.leadMin} นาที)` : ""}`,
+        otpOff
+          ? `ไม่ใช้ OTP — นักศึกษาเช็คชื่อด้วยชื่อ-นามสกุล + รหัสนักศึกษา ได้ถึง ${closesClock} น.`
+          : `OTP: ${first.session.otp} (ใช้ได้ถึง ${closesClock} น.)${group.length > 1 ? " — ใช้รหัสเดียวกันทุกวิชาในคาบนี้" : ""}`,
+        checkUrl ? `ลิงก์เช็คชื่อ: ${checkUrl}` : undefined,
+      ].filter(Boolean).join("\n");
+      const subject = group.length > 1
+        ? `เปิดคาบ ${group.length} วิชา (${first.td.start_time}) อัตโนมัติแล้ว`
+        : `เปิดคาบ ${first.course.title} อัตโนมัติแล้ว`;
+      await notifyAdminOnOpen(email, subject, message);
+    } catch (e) {
+      console.error(`[scheduler] failed to notify admin for ${group.length} opened session(s) at ${first.td.start_time}`, e);
+    }
+  }
+}
+
 async function processCourseOpen(
   accessToken: string,
   spreadsheetId: string,
-  email: string,
   course: Course,
   config: SemesterConfig,
   allSessions: Session[],
   dayOfWeek: number,
   hhmm: string,
   dateStr: string,
-  blackouts: AcademicBlackout[]
+  blackouts: AcademicBlackout[],
+  tick: OpenTickState
 ): Promise<void> {
   if (isPublicHoliday(dateStr)) return; // don't auto-open classes on a Thai public holiday
   if (isBlackoutDate(dateStr, blackouts)) return; // admin-defined no-class range (e.g. exam week)
@@ -350,7 +436,9 @@ async function processCourseOpen(
     // sooner than the admin configured. Padding both by leadMin keeps them
     // anchored to the real class start regardless of how early the session opened;
     // subtracting minutesLate does the same for a catch-up open after a missed tick.
+    const otpEnabled = config.otp_enabled !== false;
     const result = await openSessionForCourse(accessToken, spreadsheetId, {
+      otp: otpEnabled ? sharedOtpFor(tick, allSessions, dateStr, td.start_time) : undefined,
       course_id: course.course_id,
       section: course.section,
       period: td.period,
@@ -374,41 +462,13 @@ async function processCourseOpen(
     if (redis) await redis.set(openedKey, result.session.session_id, { ex: 36 * 3600 });
     console.log(
       `[scheduler] auto-opened ${course.course_id}/${course.section} period ${td.period} on ${dateStr} (lead=${leadMin}min` +
-      (minutesLate > 0 ? `, caught up ${minutesLate}min late` : "") + ")"
+      (minutesLate > 0 ? `, caught up ${minutesLate}min late` : "") +
+      (otpEnabled ? `, otp shared with ${td.start_time} group` : "") + ")"
     );
 
-    try {
-      const periodNum = parseInt(td.period, 10);
-      const periodLabel = getPeriodLabel(periodNum, td.period_end, td.start_time, td.end_time);
-      const otpOff = result.session.otp_enabled === false;
-      const baseUrl = process.env.NEXTAUTH_URL;
-      // No-OTP courses get the stable course link (the one students already have
-      // pinned); OTP courses keep the generic manual-entry page.
-      const checkUrl = baseUrl
-        ? otpOff
-          ? `${baseUrl}${courseCheckinPath(spreadsheetId, course.course_id, course.section)}`
-          : `${baseUrl}/check`
-        : undefined;
-      // Absolute clock time, not "expires in N minutes" — the message can arrive
-      // up to `leadMin` minutes before class starts, so a relative countdown read
-      // at message-open time would understate how long check-in actually stays open.
-      const otpExpiresAtMs = new Date(result.session.opened_at).getTime() + result.session.otp_expire_min * 60_000;
-      const otpExpiresClock = new Date(otpExpiresAtMs).toLocaleTimeString("th-TH", {
-        timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit",
-      });
-      const message = [
-        `เปิดคาบเรียนอัตโนมัติแล้ว: ${course.title} (${course.course_id}) Sec.${course.section}`,
-        `${periodLabel} · ${dateStr}${leadMin > 0 ? ` (เปิดล่วงหน้า ${leadMin} นาที)` : ""}`,
-        otpOff
-          ? `ไม่ใช้ OTP — นักศึกษาเช็คชื่อด้วยชื่อ-นามสกุล + รหัสนักศึกษา ได้ถึง ${otpExpiresClock} น.`
-          : `OTP: ${result.session.otp} (ใช้ได้ถึง ${otpExpiresClock} น.)`,
-        checkUrl ? `ลิงก์เช็คชื่อ: ${checkUrl}` : undefined,
-      ].filter(Boolean).join("\n");
-
-      await notifyAdminOnOpen(email, `เปิดคาบ ${course.title} อัตโนมัติแล้ว`, message);
-    } catch (e) {
-      console.error(`[scheduler] failed to notify admin for session ${result.session.session_id}`, e);
-    }
+    if (otpEnabled) tick.otpByStart.set(`${dateStr}|${td.start_time}`, result.session.otp);
+    // Notified per group after the whole open pass — see notifyOpenedGroups.
+    tick.opened.push({ course, td, leadMin, session: result.session, spreadsheetId });
   }
 }
 

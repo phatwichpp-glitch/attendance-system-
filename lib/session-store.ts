@@ -20,7 +20,12 @@ const SESSION_TTL_S = 4 * 60 * 60; // 4 hours
 const SESSION_TTL_MS = SESSION_TTL_S * 1000;
 
 const sessionKey = (sessionId: string) => `attendance:session:${sessionId}`;
+// Legacy single-value OTP key (one sessionId) — still read, no longer written.
 const otpKey = (otp: string) => `attendance:otp:${otp}`;
+// OTP → SET of sessionIds. Several sessions can share one OTP (a combined class:
+// one code on the board for every section starting together), so this is a set.
+// A new key prefix avoids WRONGTYPE errors against the old string keys.
+const otpSetKey = (otp: string) => `attendance:otpset:${otp}`;
 // Course index: spreadsheet + course + section → the most recently opened session,
 // backing the stable per-course check-in link (lib/checkin-rules.ts). Keyed by
 // spreadsheetId too, since course codes are only unique within one admin's sheet.
@@ -41,7 +46,7 @@ interface MemEntry {
 }
 
 const store = new Map<string, MemEntry>();
-const otpIndex = new Map<string, string>(); // OTP → sessionId
+const otpIndex = new Map<string, Set<string>>(); // OTP → sessionIds sharing it
 const courseIndex = new Map<string, CourseIndexEntry>(); // courseKey → latest opened session
 
 function evictExpired(): void {
@@ -51,10 +56,9 @@ function evictExpired(): void {
       store.delete(sid);
     }
   }
-  for (const [otp, sid] of otpIndex) {
-    if (!store.has(sid)) {
-      otpIndex.delete(otp);
-    }
+  for (const [otp, sids] of otpIndex) {
+    for (const sid of sids) if (!store.has(sid)) sids.delete(sid);
+    if (sids.size === 0) otpIndex.delete(otp);
   }
   for (const [key, entry] of courseIndex) {
     if (!store.has(entry.sessionId)) {
@@ -83,7 +87,10 @@ export async function registerSession(
   if (redis) {
     const entry: RedisEntry = { spreadsheetId, sealedAccessToken: sealSecret(accessToken) };
     await redis.set(sessionKey(sessionId), entry, { ex: SESSION_TTL_S });
-    if (otp) await redis.set(otpKey(otp), sessionId, { ex: SESSION_TTL_S });
+    if (otp) {
+      await redis.sadd(otpSetKey(otp), sessionId);
+      await redis.expire(otpSetKey(otp), SESSION_TTL_S);
+    }
     if (course) {
       await redis.set(courseKey(spreadsheetId, course.course_id, course.section), course, { ex: SESSION_TTL_S });
     }
@@ -92,7 +99,11 @@ export async function registerSession(
 
   evictExpired();
   store.set(sessionId, { spreadsheetId, accessToken, expiresAt: Date.now() + SESSION_TTL_MS });
-  if (otp) otpIndex.set(otp, sessionId);
+  if (otp) {
+    const set = otpIndex.get(otp) ?? new Set<string>();
+    set.add(sessionId);
+    otpIndex.set(otp, set);
+  }
   if (course) courseIndex.set(courseKey(spreadsheetId, course.course_id, course.section), course);
 }
 
@@ -141,21 +152,31 @@ export async function lookupSession(
   return { spreadsheetId: entry.spreadsheetId, accessToken: entry.accessToken };
 }
 
+/** Every live session using this OTP — more than one for a combined class whose
+ *  sections share a code. The caller picks the one the student is enrolled in. */
+export async function lookupAllByOTP(
+  otp: string
+): Promise<{ sessionId: string; spreadsheetId: string; accessToken: string }[]> {
+  const redis = getRedis();
+  let ids: string[];
+  if (redis) {
+    const [fromSet, legacy] = await Promise.all([
+      redis.smembers(otpSetKey(otp)),
+      redis.get<string>(otpKey(otp)),
+    ]);
+    ids = [...new Set([...(fromSet ?? []), ...(legacy ? [legacy] : [])])];
+  } else {
+    ids = [...(otpIndex.get(otp) ?? [])];
+  }
+  const found = await Promise.all(ids.map(async (sessionId) => {
+    const data = await lookupSession(sessionId);
+    return data ? { sessionId, ...data } : null;
+  }));
+  return found.filter((f): f is NonNullable<typeof f> => !!f);
+}
+
 export async function lookupByOTP(
   otp: string
 ): Promise<{ sessionId: string; spreadsheetId: string; accessToken: string } | undefined> {
-  const redis = getRedis();
-  if (redis) {
-    const sessionId = await redis.get<string>(otpKey(otp));
-    if (!sessionId) return undefined;
-    const data = await lookupSession(sessionId);
-    if (!data) return undefined;
-    return { sessionId, ...data };
-  }
-
-  const sessionId = otpIndex.get(otp);
-  if (!sessionId) return undefined;
-  const data = await lookupSession(sessionId);
-  if (!data) return undefined;
-  return { sessionId, ...data };
+  return (await lookupAllByOTP(otp))[0];
 }
