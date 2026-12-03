@@ -57,6 +57,32 @@ function getOrCreateFingerprint(): string {
   }
 }
 
+// Random per-browser device id — what check-in actually blocks on ("one device, one
+// student per class", lib/device-lock.ts). Unlike the fingerprints above it can't
+// collide across identical phones. Kept in localStorage *and* a long-lived cookie so
+// clearing one doesn't mint a new id; returns "" if storage is unavailable.
+const DEVICE_KEY = "checkin_device_id";
+function randomUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+function getOrCreateDeviceId(): string {
+  try {
+    const valid = (v: string | null | undefined) => !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+    let id: string | null = localStorage.getItem(DEVICE_KEY);
+    if (!valid(id)) id = document.cookie.match(/(?:^|; )cdid=([0-9a-fA-F-]{36})/)?.[1] ?? null;
+    if (!valid(id)) id = randomUuid();
+    localStorage.setItem(DEVICE_KEY, id!);
+    document.cookie = `cdid=${id}; max-age=${400 * 24 * 3600}; path=/; samesite=lax${location.protocol === "https:" ? "; secure" : ""}`;
+    return id!;
+  } catch {
+    return "";
+  }
+}
+
 // GPU-level fingerprint: canvas render quirks + WebGL renderer/vendor strings.
 // Unlike generateFingerprint() (UA-based), this is driven by the GPU/driver, so it
 // stays the same across different browsers or incognito mode on the same physical
@@ -210,7 +236,8 @@ type PreviewState =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "found"; name: string; course?: CourseLabel }
-  | { status: "notfound"; open?: CourseLabel[] };
+  | { status: "notfound"; open?: CourseLabel[] }
+  | { status: "device_used" };
 
 // ── CSS keyframes & pseudo-class overrides ───────────────────────────────────
 const CSS = `
@@ -373,6 +400,7 @@ export default function CheckClient() {
   const inputRef     = useRef<HTMLInputElement>(null);
   const fingerprintRef = useRef("");
   const gpuFingerprintRef = useRef("");
+  const deviceIdRef = useRef("");
   const gpsSamplesRef = useRef<{ lat: number; lng: number; accuracy: number }[]>([]);
   const clock = useClock(lang === "en" ? "en-GB" : "th-TH");
 
@@ -428,6 +456,7 @@ export default function CheckClient() {
   useEffect(() => {
     fingerprintRef.current = getOrCreateFingerprint();
     gpuFingerprintRef.current = generateGpuFingerprint();
+    deviceIdRef.current = getOrCreateDeviceId();
     setInAppBrowser(detectInAppBrowser());
     // A language in the link wins; otherwise this device's last choice.
     if (langParam !== "en" && langParam !== "th") {
@@ -511,10 +540,10 @@ export default function CheckClient() {
       setPreviewResult({ key, state: { status: "loading" } });
       try {
         const body = isManual
-          ? { otp: manualOtp, student_id: studentId, preview: true }
+          ? { otp: manualOtp, student_id: studentId, preview: true, device_id: deviceIdRef.current }
           : isCourseLink
-          ? { courses: coursePairs, spreadsheet_id: sid, otp: manualOtp, student_id: studentId, preview: true }
-          : { session_id: sessionId, otp, spreadsheet_id: sid, student_id: studentId, preview: true };
+          ? { courses: coursePairs, spreadsheet_id: sid, otp: manualOtp, student_id: studentId, preview: true, device_id: deviceIdRef.current }
+          : { session_id: sessionId, otp, spreadsheet_id: sid, student_id: studentId, preview: true, device_id: deviceIdRef.current };
         const res = await fetch("/api/sheets/checkin", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -530,6 +559,8 @@ export default function CheckClient() {
           } });
         } else if (res.status === 404 && d.error === "not_found") {
           setPreviewResult({ key, state: { status: "notfound", open: d.open_courses } });
+        } else if (res.status === 409 && d.error === "device_used") {
+          setPreviewResult({ key, state: { status: "device_used" } });
         } else {
           setPreviewResult({ key, state: { status: "idle" } }); // network/session issues surface at submit instead
         }
@@ -557,7 +588,7 @@ export default function CheckClient() {
         location_jitter_m: samples.length >= 2 ? computeJitterM(samples) : undefined,
         location_samples: samples.length,
       };
-      const device = { device_fingerprint: fingerprintRef.current, device_fingerprint_gpu: gpuFingerprintRef.current };
+      const device = { device_fingerprint: fingerprintRef.current, device_fingerprint_gpu: gpuFingerprintRef.current, device_id: deviceIdRef.current };
       const body = isManual
         ? { otp: manualOtp, student_id: studentId, ...device, ...locationSignals }
         : isCourseLink
@@ -575,6 +606,7 @@ export default function CheckClient() {
         if (data.error === "session_expired") { setState("session_expired"); return; }
         if (data.error === "not_open") { setState("not_open"); return; }
         if (data.error === "name_mismatch") { setState("name_mismatch"); return; }
+        if (data.error === "device_used") { setState("device_used"); return; }
         if (data.error && ["session_invalid", "session_not_found", "invalid_otp"].includes(data.error)) { setState("session_invalid"); return; }
         if (data.error === "not_found") { setOpenCourses(data.open_courses ?? null); setState("not_found"); return; }
         if (data.error === "rate_limited") { setState("rate_limited"); return; }
@@ -631,7 +663,7 @@ export default function CheckClient() {
     && (!showOtpField || manualOtp.length === 6)
     && (!showNameFields || !!firstname.trim() || !!lastname.trim())
     && (gpsMode !== "enforce" || gpsStatus !== "loading")
-    && preview.status !== "notfound" && preview.status !== "loading";
+    && preview.status !== "notfound" && preview.status !== "loading" && preview.status !== "device_used";
 
   return (
     <>
@@ -736,6 +768,16 @@ export default function CheckClient() {
             </div>
           )}
 
+          {/* ── This device already checked someone else into this class ── */}
+          {state === "device_used" && (
+            <div style={{ animation: "fadeInUp 0.3s ease" }}>
+              <DeviceUsedNotice />
+              <button onClick={backToForm} className="_ci-btn" style={{ ...BTN, backgroundColor: "white", color: "#374151", border: "1px solid #d1d5db", marginTop: 12 }}>
+                {tr("แก้รหัสนักศึกษา", "Edit student ID")}
+              </button>
+            </div>
+          )}
+
           {/* ── Name doesn't match the roster (no-OTP mode) ─────────────── */}
           {state === "name_mismatch" && (
             <div style={resultCard("red")}>
@@ -819,6 +861,7 @@ export default function CheckClient() {
                       </p>
                     </div>
                   )}
+                  {preview.status === "device_used" && <DeviceUsedNotice />}
                   {preview.status === "notfound" && (
                     <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, backgroundColor: "#FCEBEB", border: "1px solid #F09595", textAlign: "center", animation: "fadeInUp 0.2s ease" }}>
                       <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: "#A32D2D" }}>
@@ -1066,6 +1109,33 @@ export default function CheckClient() {
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
+
+/** Big, unmissable red notice: this browser already checked a different student into
+ *  this class meeting. Thai first, English second — always both, since the teacher
+ *  isn't watching a screen and the student has to understand it on the spot. */
+function DeviceUsedNotice() {
+  return (
+    <div role="alert" style={{
+      marginTop: 12, padding: "20px 18px", borderRadius: 14,
+      backgroundColor: "#FCEBEB", border: "2px solid #E24B4B", textAlign: "center",
+    }}>
+      <div style={{ fontSize: 40, lineHeight: 1 }}>⛔</div>
+      <p style={{ margin: "10px 0 0", fontSize: 20, fontWeight: 700, color: "#A32D2D", lineHeight: 1.4 }}>
+        เครื่องนี้เช็คชื่อในคาบนี้ไปแล้ว
+      </p>
+      <p style={{ margin: "8px 0 0", fontSize: 15, color: "#7f1d1d", lineHeight: 1.6 }}>
+        1 เครื่องเช็คชื่อได้ 1 คนต่อคาบ<br />ให้ใช้มือถือของตัวเองเช็คชื่อ ถ้าไม่มีเครื่อง ให้แจ้งอาจารย์
+      </p>
+      <div style={{ height: 1, backgroundColor: "#F5B5B5", margin: "14px 0 10px" }} />
+      <p style={{ margin: 0, fontSize: 14, fontWeight: 600, color: "#A32D2D", lineHeight: 1.5 }}>
+        This device has already been used to check in for this class.
+      </p>
+      <p style={{ margin: "4px 0 0", fontSize: 13, color: "#7f1d1d", lineHeight: 1.5 }}>
+        One device can check in only one student per class. Use your own phone, or tell your instructor.
+      </p>
+    </div>
+  );
+}
 
 /** Record-only GPS: location is collected if the phone gives it, but it never
  *  blocks or changes the check-in — so no permission walkthrough, no red error. */

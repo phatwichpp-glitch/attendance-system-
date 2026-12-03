@@ -24,3 +24,9 @@ export function visibleNotifyStatus(
   const kept = error.split(" / ").filter((part) => !part.startsWith("Email:"));
   return kept.length > 0 ? { error: kept.join(" / "), at: at ?? null } : { error: null, at: null };
 }
+
+// "One device = one student per class meeting" at check-in (lib/device-lock.ts).
+// Blocks only on the random per-browser id, never on fingerprints; fails open on any
+// error. Set to false (and redeploy) to stop blocking instantly — the check-in page
+// keeps sending its device id, so nothing else needs to change.
+export const DEVICE_BLOCK_ENABLED = true;

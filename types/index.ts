@@ -206,6 +206,7 @@ export type CheckInState =
   | "session_expired"
   | "not_open"          // course link opened while no session is open for that course
   | "name_mismatch"     // no-OTP mode: typed name doesn't match the roster entry for that ID
+  | "device_used"       // this browser already checked a different student into this class meeting
   | "ready"
   | "submitting"
   | "success_present"

@@ -5,10 +5,12 @@ import {
   getStudents,
   getStudentEnrollments,
   getAttendanceForSession,
+  getAllAttendance,
   addAttendance,
   appendAuditLog,
 } from "@/lib/sheets";
 import { lookupSession, lookupAllByOTP, lookupByCourse } from "@/lib/session-store";
+import { parseDeviceId, isDeviceBlocked, claimDevice, releaseDevice, type OwnerStillCheckedIn } from "@/lib/device-lock";
 import { calculateDistance } from "@/lib/haversine";
 import {
   CourseIndexEntry,
@@ -143,6 +145,7 @@ export async function POST(req: NextRequest) {
       firstname: typedFirstname,
       lastname: typedLastname,
     } = body;
+    const deviceId = parseDeviceId(body.device_id);
     let session_id: string = body.session_id ?? "";
     const coursePairs = parseCoursePairs(body);
 
@@ -319,6 +322,13 @@ export async function POST(req: NextRequest) {
       }, { status: 404 });
     }
 
+    // A device lock whose owner has no live check-in row any more (typed a wrong ID and
+    // the teacher deleted it, or it was marked absent) is stale. Read only on a conflict.
+    const ownerCheckedIn: OwnerStillCheckedIn = async ({ studentId, sessionId }) => {
+      const rows = await getAllAttendance(accessToken!, spreadsheetId);
+      return rows.some((a) => a.session_id === sessionId && a.student_id === studentId && a.status !== "absent");
+    };
+
     // 5b. Preview mode — resolve the name so the student can confirm it's really
     // them *before* submitting (one mistyped digit can check in a classmate).
     // Passes the same session/OTP gates above but writes nothing. Not available
@@ -327,6 +337,9 @@ export async function POST(req: NextRequest) {
     if (body.preview) {
       if (!otpRequired) {
         return NextResponse.json({ error: "preview_disabled" }, { status: 400 });
+      }
+      if (await isDeviceBlocked(spreadsheetId, sessionData, deviceId, student_id, ownerCheckedIn)) {
+        return NextResponse.json({ error: "device_used" }, { status: 409 });
       }
       return NextResponse.json({
         valid: true,
@@ -366,6 +379,15 @@ export async function POST(req: NextRequest) {
         distance_m: dup.distance_m,
         gps_pass: dup.gps_pass,
       });
+    }
+
+    // 6b. One device = one student per class meeting (lib/device-lock.ts): claim the
+    // device atomically *before* writing the row. Blocks on the random per-browser id
+    // only — never on fingerprints, which collide across identical phones. After the
+    // duplicate lookup, so the same student re-checking just gets their record back.
+    // Fails open on any error; the other student is never named.
+    if (await claimDevice(spreadsheetId, sessionData, deviceId, student_id, ownerCheckedIn) === "blocked") {
+      return NextResponse.json({ error: "device_used" }, { status: 409 });
     }
 
     // 7. Calculate GPS distance. "off" skips it entirely (online class); "record"
@@ -450,7 +472,12 @@ export async function POST(req: NextRequest) {
       record.edit_note = flagNotes.join(" / ");
     }
 
-    await addAttendance(accessToken, spreadsheetId, record);
+    try {
+      await addAttendance(accessToken, spreadsheetId, record);
+    } catch (e) {
+      await releaseDevice(spreadsheetId, sessionData, deviceId, student_id); // don't leave a lock without a row
+      throw e;
+    }
 
     if (flagNotes.length > 0) {
       await appendAuditLog(accessToken, spreadsheetId, {
