@@ -29,7 +29,19 @@ import type { Session } from "@/types";
 const TTL_S = 12 * 3600;
 // A lock younger than this is trusted without looking for its check-in row: the
 // owner's row may still be being written (two tabs racing). Overridable for tests.
-const freshMs = () => Number(process.env.DEVICE_LOCK_FRESH_MS ?? 120_000);
+// 30 s covers a row write (1–3 s) with margin; shorter = a wrong-ID check-in the teacher
+// deleted stops blocking sooner.
+const freshMs = () => Number(process.env.DEVICE_LOCK_FRESH_MS ?? 30_000);
+
+// Never let a slow Redis stall a check-in: each call gets this long, then the caller's
+// catch fails open.
+const REDIS_TIMEOUT_MS = 1_500;
+function withTimeout<T>(p: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`device-lock: Redis timed out after ${REDIS_TIMEOUT_MS} ms`)), REDIS_TIMEOUT_MS);
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -59,10 +71,10 @@ function store(): Store | null {
   const redis = getRedis();
   if (redis) {
     return {
-      setNx: async (k, v) => (await redis.set(k, v, { nx: true, ex: TTL_S })) === "OK",
-      get: async (k) => (await redis.get<Lock>(k)) ?? null,
-      set: async (k, v) => { await redis.set(k, v, { ex: TTL_S }); },
-      del: async (k) => { await redis.del(k); },
+      setNx: async (k, v) => (await withTimeout(redis.set(k, v, { nx: true, ex: TTL_S }))) === "OK",
+      get: async (k) => (await withTimeout(redis.get<Lock>(k))) ?? null,
+      set: async (k, v) => { await withTimeout(redis.set(k, v, { ex: TTL_S })); },
+      del: async (k) => { await withTimeout(redis.del(k)); },
     };
   }
   if (process.env.VERCEL) return null; // per-instance memory would be meaningless on serverless

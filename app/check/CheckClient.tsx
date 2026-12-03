@@ -70,17 +70,23 @@ function randomUuid(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 function getOrCreateDeviceId(): string {
-  try {
-    const valid = (v: string | null | undefined) => !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
-    let id: string | null = localStorage.getItem(DEVICE_KEY);
-    if (!valid(id)) id = document.cookie.match(/(?:^|; )cdid=([0-9a-fA-F-]{36})/)?.[1] ?? null;
-    if (!valid(id)) id = randomUuid();
-    localStorage.setItem(DEVICE_KEY, id!);
-    document.cookie = `cdid=${id}; max-age=${400 * 24 * 3600}; path=/; samesite=lax${location.protocol === "https:" ? "; secure" : ""}`;
-    return id!;
-  } catch {
-    return "";
+  const valid = (v: string | null | undefined): v is string =>
+    !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+  // Each store in its own try: one being blocked (e.g. localStorage in some private
+  // modes) must not stop the other from keeping the id.
+  let id: string | null = null;
+  try { id = localStorage.getItem(DEVICE_KEY); } catch { /* storage blocked */ }
+  if (!valid(id)) {
+    try { id = document.cookie.match(/(?:^|; )cdid=([0-9a-fA-F-]{36})/)?.[1] ?? null; } catch { /* cookies blocked */ }
   }
+  if (!valid(id)) {
+    try { id = randomUuid(); } catch { return ""; }
+  }
+  try { localStorage.setItem(DEVICE_KEY, id); } catch { /* storage blocked */ }
+  try {
+    document.cookie = `cdid=${id}; max-age=${400 * 24 * 3600}; path=/; samesite=lax${location.protocol === "https:" ? "; secure" : ""}`;
+  } catch { /* cookies blocked */ }
+  return id;
 }
 
 // GPU-level fingerprint: canvas render quirks + WebGL renderer/vendor strings.

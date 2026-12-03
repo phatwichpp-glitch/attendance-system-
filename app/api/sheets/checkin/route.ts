@@ -91,7 +91,11 @@ const RATE_LIMIT_MAX_PER_IP = 300;      // backstop across a shared campus IP
 // share the same debounced input as a student correcting typos while typing,
 // so counting them against RATE_LIMIT_MAX_PER_STUDENT could lock a real student
 // out of their own check-in before they ever submit it.
-const PREVIEW_RATE_LIMIT_MAX_PER_IP = 30;
+// 300 to match the per-IP backstop: a 30–50 student class behind one campus NAT
+// previews several times each while typing (was 30 — the 31st preview in a minute
+// got 429, which the page silently treats as "no preview", hiding the name check
+// and the device-used notice until submit).
+const PREVIEW_RATE_LIMIT_MAX_PER_IP = 300;
 const ipHits = new Map<string, { count: number; windowStart: number }>();
 
 function bumpCounter(key: string, max: number): boolean {

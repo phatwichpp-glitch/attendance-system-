@@ -444,7 +444,16 @@ async function processCourseOpen(
       end_time: td.end_time,
     });
 
-    if (redis) await redis.set(openedKey, result.session.session_id, { ex: 36 * 3600 });
+    // The session is already open — a failed marker write must not stop the OTP
+    // being shared with its group and the LINE notification below (worst case: a
+    // session deleted mid-window could be re-opened once).
+    if (redis) {
+      try {
+        await redis.set(openedKey, result.session.session_id, { ex: 36 * 3600 });
+      } catch (e) {
+        console.error(`[scheduler] failed to write opened-marker for ${course.course_id}/${course.section} — continuing`, e);
+      }
+    }
     console.log(
       `[scheduler] auto-opened ${course.course_id}/${course.section} period ${td.period} on ${dateStr} (lead=${leadMin}min` +
       (minutesLate > 0 ? `, caught up ${minutesLate}min late` : "") +
