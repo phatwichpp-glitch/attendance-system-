@@ -28,6 +28,78 @@ function scheduleText(c: SetupBundle["courses"][number]): string {
   return `${days} ${t.start_time}–${t.end_time}`;
 }
 
+interface LinePrefs {
+  line_available: boolean;
+  line_linked: boolean;
+  line_notify: boolean;
+  account_email?: string;
+}
+
+/**
+ * After a setup import: get the teacher onto LINE notifications ("class opened"
+ * messages) in the same sitting. Prefs are per Google account, so a teacher who
+ * linked LINE under another account before sees here that this one isn't linked.
+ */
+function LineNotifyCard() {
+  const [prefs, setPrefs] = useState<LinePrefs | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    fetch("/api/sheets/notification-prefs")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setPrefs(d))
+      .catch(() => setPrefs(null));
+  }, []);
+
+  if (!prefs?.line_available) return null; // no LINE Official Account on this server
+
+  const turnOn = async () => {
+    setSaving(true);
+    setError("");
+    const res = await fetch("/api/sheets/notification-prefs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ line_notify: true }),
+    }).catch(() => null);
+    if (res?.ok) setPrefs({ ...prefs, line_notify: true });
+    else setError("เปิดไม่สำเร็จ — ลองที่หน้า Notifications แทน");
+    setSaving(false);
+  };
+
+  const done = prefs.line_linked && prefs.line_notify;
+  return (
+    <div className="card space-y-2" style={done ? undefined : { border: "1px solid #EF9F27" }}>
+      <p className="font-medium text-gray-900">LINE Notifications — แจ้งอาจารย์เมื่อระบบเปิดคาบ</p>
+      {done ? (
+        <p className="text-[13px]" style={{ color: "#3B6D11" }}>
+          ✓ บัญชีนี้เชื่อม LINE และเปิดแจ้งเตือนไว้แล้ว — ทุกครั้งที่ระบบเปิดคาบให้ จะส่ง LINE แจ้งพร้อมลิงก์เช็คชื่อ
+        </p>
+      ) : prefs.line_linked ? (
+        <>
+          <p className="text-[13px]" style={{ color: "#5F5E5A" }}>
+            บัญชีนี้เชื่อม LINE ไว้แล้ว แต่การแจ้งเตือนปิดอยู่
+          </p>
+          <button onClick={turnOn} disabled={saving} className="btn-primary text-[13px]" style={{ minHeight: 36 }}>
+            {saving ? <Spinner className="h-4 w-4" /> : "เปิดแจ้งเตือนทาง LINE"}
+          </button>
+        </>
+      ) : (
+        <>
+          <p className="text-[13px]" style={{ color: "#5F5E5A" }}>
+            บัญชี {prefs.account_email ? <b>{prefs.account_email}</b> : "นี้"} ยังไม่ได้เชื่อม LINE — การตั้งค่า LINE แยกตามบัญชี Google
+            ถ้าเคยเชื่อมไว้กับบัญชีอื่น ต้องเชื่อมใหม่กับบัญชีนี้ (ใช้เวลาประมาณ 2 นาที)
+          </p>
+          <Link href="/admin/notifications" className="btn-primary text-[13px] text-center block" style={{ minHeight: 36 }}>
+            เชื่อม LINE
+          </Link>
+        </>
+      )}
+      {error && <p className="text-[12px]" style={{ color: "#A32D2D" }}>{error}</p>}
+    </div>
+  );
+}
+
 /**
  * Review-then-import for a setup bundle (lib/setup-bundle.ts): every course, its
  * roster, schedule and check-in rules, plus the no-auto-open ranges, in one click.
@@ -159,6 +231,7 @@ export default function SetupBundleImport({ bundle, onCancel }: { bundle: SetupB
             {bundle.rules.otp_enabled ? " แล้วกรอก OTP + รหัสนักศึกษา" : " แล้วกรอกชื่อ-นามสกุล + รหัสนักศึกษา"}
           </p>
         </div>
+        <LineNotifyCard />
         {blackoutWarning && (
           <div className="rounded-lg px-4 py-3 text-[13px]" style={{ backgroundColor: "#FEF3E2", color: "#8C5A0B" }}>
             {blackoutWarning}

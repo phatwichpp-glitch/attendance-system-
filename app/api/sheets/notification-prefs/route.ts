@@ -12,6 +12,9 @@ export async function GET() {
   return NextResponse.json({
     ...prefs,
     line_available: isLineConfigured(),
+    // Prefs are per Google account — showing which one helps a teacher who linked
+    // LINE under a different account before (2026-12-03) see why it isn't linked here.
+    account_email: session.user.email,
   });
 }
 
