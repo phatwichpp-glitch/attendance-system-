@@ -7,7 +7,7 @@ interface ClockData {
   combined: string;
 }
 
-export function useClock(): ClockData {
+export function useClock(locale: string = "th-TH"): ClockData {
   const [now, setNow] = useState<Date | null>(null);
 
   useEffect(() => {
@@ -18,21 +18,21 @@ export function useClock(): ClockData {
 
   if (!now) return { date: "", time: "", timeShort: "", combined: "" };
 
-  const date = now.toLocaleDateString("th-TH", {
+  const date = now.toLocaleDateString(locale, {
     weekday: "short",
     day: "numeric",
     month: "short",
     year: "numeric",
   });
 
-  const time = now.toLocaleTimeString("th-TH", {
+  const time = now.toLocaleTimeString(locale, {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
     hour12: false,
   });
 
-  const timeShort = now.toLocaleTimeString("th-TH", {
+  const timeShort = now.toLocaleTimeString(locale, {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,

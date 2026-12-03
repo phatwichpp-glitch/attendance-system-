@@ -210,7 +210,12 @@ export async function POST(req: NextRequest) {
           enrolled.some((e) => e.course_id === h.ref.course_id && e.section === h.ref.section)
         );
         if (!match) {
-          return NextResponse.json({ error: "not_found" }, { status: 404 });
+          // Say which classes *are* open, so a student whose own class isn't open
+          // yet (another section on the same link is) can tell that from a typo.
+          return NextResponse.json({
+            error: "not_found",
+            open_courses: live.map((h) => ({ course_id: h.ref.course_id, section: h.ref.section })),
+          }, { status: 404 });
         }
         chosen = match;
       }
@@ -305,7 +310,13 @@ export async function POST(req: NextRequest) {
     );
     const student = students.find((s) => s.student_id === student_id);
     if (!student) {
-      return NextResponse.json({ error: "not_found" }, { status: 404 });
+      // Combined link with just one class open: name it (see the open_courses note above).
+      return NextResponse.json({
+        error: "not_found",
+        ...(coursePairs.length > 1
+          ? { open_courses: [{ course_id: sessionData.course_id, section: sessionData.section }] }
+          : {}),
+      }, { status: 404 });
     }
 
     // 5b. Preview mode — resolve the name so the student can confirm it's really
@@ -321,6 +332,10 @@ export async function POST(req: NextRequest) {
         valid: true,
         preview: true,
         student: { firstname: student.firstname, lastname: student.lastname },
+        // A combined link / shared OTP serves several classes — tell the student
+        // which one this check-in will land in, instead of the link's first course.
+        course_id: sessionData.course_id,
+        section: sessionData.section,
       });
     }
 

@@ -114,7 +114,21 @@ interface Result {
   course_id?: string;
   section?: string;
   error?: string;
+  open_courses?: CourseLabel[];
 }
+
+interface CourseLabel { course_id: string; section: string }
+
+// Student page language. Thai by default; `&lang=en` on the link (for an
+// international-program section) or the header switch picks English, and the
+// switch is remembered on the device.
+type Lang = "th" | "en";
+const LANG_KEY = "checkin_lang";
+type Tr = (th: string, en: string) => string;
+
+// Sections are stored registrar-style ("001 / 000") — students know "001".
+const shortSec = (sec: string) => sec.split("/")[0].trim();
+const courseText = (c: CourseLabel) => `${c.course_id} · Sec ${shortSec(c.section)}`;
 
 // Public session info returned by the check-in pre-check (see publicSessionInfo
 // in the check-in route) — never includes the OTP.
@@ -181,7 +195,7 @@ function detectInAppBrowser(): string | null {
   // Generic Android in-app WebView marker (e.g. other apps' embedded browsers
   // not named above) — still steer these into the same "open in browser" flow
   // rather than falling through to a bare denied/unavailable message.
-  if (/; ?wv\)/i.test(ua)) return "แอปนี้";
+  if (/; ?wv\)/i.test(ua)) return "in-app";
   return null;
 }
 
@@ -195,8 +209,8 @@ type GpsStatus = "loading" | "ready" | "denied" | "unavailable" | "unsupported";
 type PreviewState =
   | { status: "idle" }
   | { status: "loading" }
-  | { status: "found"; name: string }
-  | { status: "notfound" };
+  | { status: "found"; name: string; course?: CourseLabel }
+  | { status: "notfound"; open?: CourseLabel[] };
 
 // ── CSS keyframes & pseudo-class overrides ───────────────────────────────────
 const CSS = `
@@ -326,8 +340,18 @@ export default function CheckClient() {
   const isCombined   = coursePairs.length > 1;
   const isCourseLink = !sessionId && coursePairs.length > 0 && !!sid;
   const isManual  = !sessionId && !otp && !isCourseLink;
+  const langParam = sp.get("lang");
 
+  const [lang, setLang]               = useState<Lang>(langParam === "en" ? "en" : "th");
+  const tr: Tr = (th, en) => (lang === "en" ? en : th);
+  const switchLang = () => {
+    const next: Lang = lang === "en" ? "th" : "en";
+    setLang(next);
+    try { localStorage.setItem(LANG_KEY, next); } catch { /* storage unavailable */ }
+  };
   const [state, setState]             = useState<CheckInState>("loading");
+  // Classes open right now on a combined link, when the student's isn't one of them.
+  const [openCourses, setOpenCourses] = useState<CourseLabel[] | null>(null);
   const [studentId, setStudentId]     = useState("");
   const [manualOtp, setManualOtp]     = useState("");
   const [firstname, setFirstname]     = useState("");
@@ -350,7 +374,7 @@ export default function CheckClient() {
   const fingerprintRef = useRef("");
   const gpuFingerprintRef = useRef("");
   const gpsSamplesRef = useRef<{ lat: number; lng: number; accuracy: number }[]>([]);
-  const clock = useClock();
+  const clock = useClock(lang === "en" ? "en-GB" : "th-TH");
 
   const requestGps = useCallback(() => {
     if (!("geolocation" in navigator)) {
@@ -405,6 +429,13 @@ export default function CheckClient() {
     fingerprintRef.current = getOrCreateFingerprint();
     gpuFingerprintRef.current = generateGpuFingerprint();
     setInAppBrowser(detectInAppBrowser());
+    // A language in the link wins; otherwise this device's last choice.
+    if (langParam !== "en" && langParam !== "th") {
+      try {
+        const saved = localStorage.getItem(LANG_KEY);
+        if (saved === "en" || saved === "th") setLang(saved);
+      } catch { /* storage unavailable */ }
+    }
 
     // Manual mode doesn't know the session's GPS rule yet — ask up front as before.
     if (isManual) { requestGps(); setState("ready"); return; }
@@ -492,9 +523,13 @@ export default function CheckClient() {
         const d = await res.json();
         if (cancelled) return;
         if (res.ok && d.student) {
-          setPreviewResult({ key, state: { status: "found", name: `${d.student.firstname} ${d.student.lastname}`.trim() } });
+          setPreviewResult({ key, state: {
+            status: "found",
+            name: `${d.student.firstname} ${d.student.lastname}`.trim(),
+            course: d.course_id ? { course_id: d.course_id, section: d.section ?? "" } : undefined,
+          } });
         } else if (res.status === 404 && d.error === "not_found") {
-          setPreviewResult({ key, state: { status: "notfound" } });
+          setPreviewResult({ key, state: { status: "notfound", open: d.open_courses } });
         } else {
           setPreviewResult({ key, state: { status: "idle" } }); // network/session issues surface at submit instead
         }
@@ -541,7 +576,7 @@ export default function CheckClient() {
         if (data.error === "not_open") { setState("not_open"); return; }
         if (data.error === "name_mismatch") { setState("name_mismatch"); return; }
         if (data.error && ["session_invalid", "session_not_found", "invalid_otp"].includes(data.error)) { setState("session_invalid"); return; }
-        if (data.error === "not_found") { setState("not_found"); return; }
+        if (data.error === "not_found") { setOpenCourses(data.open_courses ?? null); setState("not_found"); return; }
         if (data.error === "rate_limited") { setState("rate_limited"); return; }
         setState("error"); return;
       }
@@ -564,11 +599,29 @@ export default function CheckClient() {
   const reset = () => { setStudentId(""); setManualOtp(""); setResult(null); setState("ready"); };
   // Back to the form with everything still filled in — for a typo in the name.
   const backToForm = () => { setResult(null); setState("ready"); };
-  const fmt   = (iso: string) => new Date(iso).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" }) + " น.";
+  const fmt   = (iso: string) => lang === "en"
+    ? new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })
+    : new Date(iso).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" }) + " น.";
+
+  // The student's own class, once known. A combined link (or shared OTP) serves
+  // several classes, and its pre-check can only list them all — showing the first
+  // one there made another class's students think they had the wrong course.
+  const myCourse: CourseLabel | null =
+    result?.course_id ? { course_id: result.course_id, section: result.section ?? "" }
+    : preview.status === "found" && preview.course ? preview.course
+    : null;
 
   // Header course line
   const isTerminal  = state === "session_invalid" || state === "session_expired";
-  const headerText  = isTerminal ? "Session Closed" : session ? `${session.courseId} · Period ${session.period}` : isManual ? "Manual Check-In" : null;
+  const headerText  = isTerminal ? "Session Closed"
+    : myCourse ? courseText(myCourse)
+    : session ? (isCombined && !session.section
+        ? `${tr("เปิดอยู่", "Open now")}: ${session.courseId}`
+        : `${session.courseId} · ${tr("คาบ", "Period")} ${session.period}`)
+    : isManual ? "Manual Check-In" : null;
+  const footerCourse = myCourse ? courseText(myCourse)
+    : session ? (session.section ? courseText({ course_id: session.courseId, section: session.section }) : session.courseId)
+    : "";
   const headerColor = isTerminal ? "#A32D2D" : "#374151";
 
   const submitting  = state === "submitting";
@@ -588,9 +641,22 @@ export default function CheckClient() {
 
           {/* ── Header ─────────────────────────────────────────────────── */}
           <div style={{ marginBottom: 4 }}>
-            <span style={{ fontSize: 11, color: "#9ca3af", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.08em" }}>
-              Attendance
-            </span>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span style={{ fontSize: 11, color: "#9ca3af", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.08em" }}>
+                Attendance
+              </span>
+              <button
+                type="button"
+                onClick={switchLang}
+                aria-label={lang === "en" ? "เปลี่ยนเป็นภาษาไทย" : "Switch to English"}
+                style={{
+                  fontSize: 12, fontWeight: 600, color: "#185FA5", background: "white",
+                  border: "1px solid #c7dcf0", borderRadius: 999, padding: "4px 12px", cursor: "pointer",
+                }}
+              >
+                {lang === "en" ? "ภาษาไทย" : "English"}
+              </button>
+            </div>
             {headerText && (
               <p style={{ fontSize: 15, fontWeight: 600, color: headerColor, margin: "3px 0 0", textAlign: "center" }}>
                 {headerText}
@@ -611,10 +677,16 @@ export default function CheckClient() {
               backgroundColor: "#FAEEDA", border: "1px solid #EF9F27", borderRadius: 12,
               padding: "12px 14px", fontSize: 12, color: "#78350F", lineHeight: 1.6,
             }}>
-              <strong>⚠ เปิดผ่านแอป {inAppBrowser} อยู่ — ระบบตำแหน่งอาจไม่ทำงาน</strong>
+              <strong>
+                {inAppBrowser === "in-app"
+                  ? tr("⚠ เปิดผ่านแอปอยู่ — ระบบตำแหน่งอาจไม่ทำงาน", "⚠ Opened inside an app — location may not work")
+                  : tr(`⚠ เปิดผ่านแอป ${inAppBrowser} อยู่ — ระบบตำแหน่งอาจไม่ทำงาน`, `⚠ Opened inside ${inAppBrowser} — location may not work`)}
+              </strong>
               <br />
-              กดปุ่มเมนู (⋯ หรือจุดสามจุด) ที่มุมหน้าจอ แล้วเลือก &quot;เปิดด้วยเบราว์เซอร์&quot;
-              หรือ &quot;Open in Browser&quot; เพื่อเปิดหน้านี้ใน Chrome/Safari แทน
+              {tr(
+                "กดปุ่มเมนู (⋯ หรือจุดสามจุด) ที่มุมหน้าจอ แล้วเลือก \"เปิดด้วยเบราว์เซอร์\" หรือ \"Open in Browser\" เพื่อเปิดหน้านี้ใน Chrome/Safari แทน",
+                "Tap the menu (⋯) in the corner of the screen and choose \"Open in Browser\" to open this page in Chrome/Safari instead."
+              )}
             </div>
           )}
 
@@ -623,7 +695,7 @@ export default function CheckClient() {
             <div style={CARD}>
               <div style={{ textAlign: "center", padding: "40px 0" }}>
                 <SpinEl size={32} />
-                <p style={{ fontSize: 13, color: "#9ca3af", marginTop: 14 }}>กำลังตรวจสอบคาบเรียน...</p>
+                <p style={{ fontSize: 13, color: "#9ca3af", marginTop: 14 }}>{tr("กำลังตรวจสอบคาบเรียน...", "Checking the class...")}</p>
               </div>
             </div>
           )}
@@ -636,13 +708,13 @@ export default function CheckClient() {
               <p style={R_SUB}>
                 {state === "session_expired"
                   ? isCourseLink && !otpEnabled
-                    ? "หมดเวลาเช็คชื่อของคาบนี้แล้ว"
-                    : "คาบเรียนนี้ปิดแล้ว หรือรหัส OTP หมดอายุ"
-                  : isManual ? "ไม่พบรหัส OTP นี้ หรือยังไม่มีคาบเรียนที่เปิดอยู่"
-                  : isCourseLink ? "รหัส OTP ไม่ถูกต้อง หรือลิงก์นี้ไม่ถูกต้อง"
-                  : "QR code อาจหมดอายุหรือไม่ถูกต้อง"}
+                    ? tr("หมดเวลาเช็คชื่อของคาบนี้แล้ว", "Check-in for this class has closed.")
+                    : tr("คาบเรียนนี้ปิดแล้ว หรือรหัส OTP หมดอายุ", "This class is closed, or the OTP has expired.")
+                  : isManual ? tr("ไม่พบรหัส OTP นี้ หรือยังไม่มีคาบเรียนที่เปิดอยู่", "This OTP wasn't found, or no class is open right now.")
+                  : isCourseLink ? tr("รหัส OTP ไม่ถูกต้อง หรือลิงก์นี้ไม่ถูกต้อง", "Wrong OTP, or this link isn't valid.")
+                  : tr("QR code อาจหมดอายุหรือไม่ถูกต้อง", "This QR code may have expired or isn't valid.")}
               </p>
-              <p style={{ ...R_SUB, marginTop: 4 }}>กรุณาติดต่ออาจารย์ผู้สอน</p>
+              <p style={{ ...R_SUB, marginTop: 4 }}>{tr("กรุณาติดต่ออาจารย์ผู้สอน", "Please contact your instructor.")}</p>
               {(isManual || (isCourseLink && state === "session_invalid")) && <RetryBtn onClick={reset} />}
             </div>
           )}
@@ -651,15 +723,15 @@ export default function CheckClient() {
           {state === "not_open" && (
             <div style={resultCard("blue")}>
               <ResultIcon type="clock" color="#185FA5" />
-              <p style={rTitle("#185FA5")}>ยังไม่เปิดเช็คชื่อ</p>
+              <p style={rTitle("#185FA5")}>{tr("ยังไม่เปิดเช็คชื่อ", "Check-in Not Open Yet")}</p>
               <p style={{ ...R_SUB, color: "#1e3a5f" }}>
-                ตอนนี้ยังไม่มีคาบเรียนที่เปิดให้เช็คชื่อสำหรับวิชานี้
+                {tr("ตอนนี้ยังไม่มีคาบเรียนที่เปิดให้เช็คชื่อสำหรับวิชานี้", "No class is open for check-in on this link right now.")}
               </p>
               <p style={{ ...R_SUB, color: "#1e3a5f", marginTop: 4 }}>
-                ลิงก์นี้ใช้ได้ทุกคาบ — เปิดลิงก์เดิมอีกครั้งเมื่อถึงเวลาเรียน
+                {tr("ลิงก์นี้ใช้ได้ทุกคาบ — เปิดลิงก์เดิมอีกครั้งเมื่อถึงเวลาเรียน", "This link works for every class — open it again when class starts.")}
               </p>
               <button onClick={() => window.location.reload()} className="_ci-btn" style={{ ...BTN, marginTop: 16 }}>
-                ลองอีกครั้ง
+                {tr("ลองอีกครั้ง", "Try Again")}
               </button>
             </div>
           )}
@@ -668,12 +740,16 @@ export default function CheckClient() {
           {state === "name_mismatch" && (
             <div style={resultCard("red")}>
               <ResultIcon type="user" color="#A32D2D" />
-              <p style={rTitle("#A32D2D")}>ชื่อไม่ตรงกับรายชื่อ</p>
+              <p style={rTitle("#A32D2D")}>{tr("ชื่อไม่ตรงกับรายชื่อ", "Name Doesn't Match")}</p>
               <p style={{ ...R_SUB, color: "#7f1d1d" }}>
-                ชื่อ-นามสกุลที่กรอกไม่ตรงกับรายชื่อของรหัส <span style={{ fontFamily: "monospace" }}>{studentId}</span> ในระบบ
+                {tr("ชื่อ-นามสกุลที่กรอกไม่ตรงกับรายชื่อของรหัส", "The name you typed doesn't match the class list for ID")}{" "}
+                <span style={{ fontFamily: "monospace" }}>{studentId}</span>
               </p>
               <p style={{ ...R_SUB, color: "#7f1d1d", marginTop: 4 }}>
-                ตรวจตัวสะกดให้ตรงกับรายชื่อที่อาจารย์ใช้ (ไม่ต้องใส่คำนำหน้าชื่อ) และตรวจว่ารหัสนักศึกษาถูกต้อง
+                {tr(
+                  "ตรวจตัวสะกดให้ตรงกับรายชื่อที่อาจารย์ใช้ (ไม่ต้องใส่คำนำหน้าชื่อ) และตรวจว่ารหัสนักศึกษาถูกต้อง",
+                  "Spell it exactly as on the class list (no title such as Mr./Ms.) and check your student ID."
+                )}
               </p>
               <RetryBtn onClick={backToForm} />
             </div>
@@ -690,14 +766,14 @@ export default function CheckClient() {
                   borderRadius: 20, padding: "4px 12px",
                   fontSize: 11, color: "#854F0B", fontWeight: 500, marginBottom: 18,
                 }}>
-                  ● Manual Check-In · กรอกรหัส OTP จากหน้าจอหน้าห้อง
+                  ● Manual Check-In · {tr("กรอกรหัส OTP จากหน้าจอหน้าห้อง", "type the OTP shown in class")}
                 </div>
               )}
 
               {/* GPS status — hidden entirely for an online (GPS off) session, and a
                   low-key, non-blocking note when location is only being recorded. */}
               {gpsMode === "record" ? (
-                <SoftGpsNote status={gpsStatus} />
+                <SoftGpsNote status={gpsStatus} tr={tr} />
               ) : gpsMode === "enforce" ? (
                 <GpsRow
                   status={gpsStatus}
@@ -705,6 +781,7 @@ export default function CheckClient() {
                   showHelp={showHelp}
                   onToggleHelp={() => setShowHelp((v) => !v)}
                   onRetry={requestGps}
+                  tr={tr}
                 />
               ) : null}
 
@@ -719,7 +796,7 @@ export default function CheckClient() {
                     maxLength={9}
                     value={studentId}
                     onChange={(e) => setStudentId(e.target.value.replace(/\D/g, "").slice(0, 9))}
-                    placeholder="กรอกรหัสนักศึกษา 9 หลัก"
+                    placeholder={tr("กรอกรหัสนักศึกษา 9 หลัก", "9-digit student ID")}
                     className="_ci-input"
                     style={INPUT_BASE}
                     autoComplete="off"
@@ -729,18 +806,36 @@ export default function CheckClient() {
 
                   {/* Name confirmation — verify identity before submitting */}
                   {preview.status === "loading" && (
-                    <p style={{ ...INPUT_SUB, marginTop: 8 }}>กำลังตรวจสอบรหัส...</p>
+                    <p style={{ ...INPUT_SUB, marginTop: 8 }}>{tr("กำลังตรวจสอบรหัส...", "Checking ID...")}</p>
                   )}
                   {preview.status === "found" && (
                     <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, backgroundColor: "#EAF3DE", border: "1px solid #97C459", textAlign: "center", animation: "fadeInUp 0.2s ease" }}>
                       <p style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#3B6D11" }}>✓ {preview.name}</p>
-                      <p style={{ margin: "3px 0 0", fontSize: 11, color: "#3B6D11" }}>ตรวจสอบว่าเป็นชื่อของคุณ แล้วกดเช็คชื่อ</p>
+                      {isCombined && preview.course && (
+                        <p style={{ margin: "2px 0 0", fontSize: 12, fontWeight: 600, color: "#3B6D11" }}>{courseText(preview.course)}</p>
+                      )}
+                      <p style={{ margin: "3px 0 0", fontSize: 11, color: "#3B6D11" }}>
+                        {tr("ตรวจสอบว่าเป็นชื่อของคุณ แล้วกดเช็คชื่อ", "Make sure this is you, then tap Check In")}
+                      </p>
                     </div>
                   )}
                   {preview.status === "notfound" && (
                     <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, backgroundColor: "#FCEBEB", border: "1px solid #F09595", textAlign: "center", animation: "fadeInUp 0.2s ease" }}>
-                      <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: "#A32D2D" }}>ไม่พบรหัสนี้ในรายวิชา</p>
-                      <p style={{ margin: "3px 0 0", fontSize: 11, color: "#A32D2D" }}>ตรวจสอบรหัสนักศึกษาอีกครั้ง</p>
+                      <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: "#A32D2D" }}>
+                        {preview.open?.length
+                          ? tr("ไม่พบรหัสนี้ในวิชาที่เปิดอยู่ตอนนี้", "This ID isn't in the class open right now")
+                          : tr("ไม่พบรหัสนี้ในรายวิชา", "This ID isn't on the class list")}
+                      </p>
+                      {preview.open?.length ? (
+                        <p style={{ margin: "3px 0 0", fontSize: 11, color: "#A32D2D" }}>
+                          {tr("เปิดอยู่", "Open now")}: {preview.open.map(courseText).join(", ")}
+                        </p>
+                      ) : null}
+                      <p style={{ margin: "3px 0 0", fontSize: 11, color: "#A32D2D" }}>
+                        {preview.open?.length
+                          ? tr("ตรวจรหัสอีกครั้ง หรือถ้าวิชาของคุณยังไม่ถึงเวลา ให้เปิดลิงก์อีกครั้งตอนเริ่มคาบ", "Check your ID — or if your class hasn't started yet, open the link again when it does.")
+                          : tr("ตรวจสอบรหัสนักศึกษาอีกครั้ง", "Please check your student ID.")}
+                      </p>
                     </div>
                   )}
                 </div>
@@ -753,7 +848,7 @@ export default function CheckClient() {
                       type="text"
                       value={firstname}
                       onChange={(e) => setFirstname(e.target.value)}
-                      placeholder="ชื่อ"
+                      placeholder={tr("ชื่อ", "First name")}
                       className="_ci-input"
                       style={NAME_INPUT}
                       autoComplete="given-name"
@@ -764,14 +859,17 @@ export default function CheckClient() {
                       type="text"
                       value={lastname}
                       onChange={(e) => setLastname(e.target.value)}
-                      placeholder="นามสกุล (ถ้ามี)"
+                      placeholder={tr("นามสกุล (ถ้ามี)", "Last name (if any)")}
                       className="_ci-input"
                       style={NAME_INPUT}
                       autoComplete="family-name"
                       disabled={submitting}
                     />
                     <p style={{ ...INPUT_SUB, marginTop: 6 }}>
-                      กรอกให้ตรงกับรายชื่อในระบบ ไม่ต้องใส่คำนำหน้าชื่อ — เครื่องนี้จะจำไว้ให้ครั้งถัดไป
+                      {tr(
+                        "กรอกให้ตรงกับรายชื่อในระบบ ไม่ต้องใส่คำนำหน้าชื่อ — เครื่องนี้จะจำไว้ให้ครั้งถัดไป",
+                        "Type it exactly as on the class list, without a title — this device will remember it next time."
+                      )}
                     </p>
                   </div>
                 )}
@@ -786,7 +884,9 @@ export default function CheckClient() {
                       maxLength={6}
                       value={manualOtp}
                       onChange={(e) => setManualOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      placeholder={isCourseLink ? "รหัส 6 หลักจากอาจารย์" : "รหัส 6 หลักจากหน้าจอ"}
+                      placeholder={isCourseLink
+                        ? tr("รหัส 6 หลักจากอาจารย์", "6-digit code from instructor")
+                        : tr("รหัส 6 หลักจากหน้าจอ", "6-digit code on screen")}
                       className="_ci-input"
                       style={{ ...INPUT_BASE, fontSize: 22, letterSpacing: 8, padding: "16px" }}
                       autoComplete="off"
@@ -814,15 +914,18 @@ export default function CheckClient() {
               <ResultIcon type="check" color="#3B6D11" />
               <p style={rTitle("#3B6D11")}>Checked In ✓</p>
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
-              {isCombined && result?.course_id && <p style={R_DIST}>{result.course_id} · Sec {result.section}</p>}
+              {isCombined && myCourse && <p style={R_DIST}>{courseText(myCourse)}</p>}
               {result?.checked_at && <p style={R_TIME}>{fmt(result.checked_at)}</p>}
               {/* Record-only GPS never affects the result — don't surface it to the student. */}
               {result?.gps_mode !== "record" && result?.distance_m !== undefined && (
-                <p style={R_DIST}>📍 ห่างจากห้องเรียน {result.distance_m} เมตร</p>
+                <p style={R_DIST}>📍 {tr(`ห่างจากห้องเรียน ${result.distance_m} เมตร`, `${result.distance_m} m from the classroom`)}</p>
               )}
               {result?.flagged && result.gps_mode !== "record" && (
                 <p style={{ ...R_SUB, fontSize: 12, color: "#854F0B", marginTop: 10 }}>
-                  ระบบตรวจพบสัญญาณ GPS ที่ผิดปกติระหว่างเช็คชื่อ — กรุณาแจ้งอาจารย์ผู้สอนว่าระบบ GPS มีปัญหา
+                  {tr(
+                    "ระบบตรวจพบสัญญาณ GPS ที่ผิดปกติระหว่างเช็คชื่อ — กรุณาแจ้งอาจารย์ผู้สอนว่าระบบ GPS มีปัญหา",
+                    "An unusual GPS signal was detected — please tell your instructor there was a GPS problem."
+                  )}
                 </p>
               )}
             </div>
@@ -834,14 +937,17 @@ export default function CheckClient() {
               <ResultIcon type="clock" color="#854F0B" />
               <p style={rTitle("#854F0B")}>Checked In — Late</p>
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
-              {isCombined && result?.course_id && <p style={R_DIST}>{result.course_id} · Sec {result.section}</p>}
+              {isCombined && myCourse && <p style={R_DIST}>{courseText(myCourse)}</p>}
               {result?.checked_at && <p style={R_TIME}>{fmt(result.checked_at)}</p>}
               <p style={{ ...R_SUB, fontSize: 11, color: "#92400E", marginTop: 10 }}>
-                เช็คชื่อหลังเวลาที่กำหนด — ระบบบันทึกสถานะเป็น &quot;สาย&quot;
+                {tr("เช็คชื่อหลังเวลาที่กำหนด — ระบบบันทึกสถานะเป็น \"สาย\"", "Checked in after the late cutoff — recorded as \"Late\".")}
               </p>
               {result?.flagged && result.gps_mode !== "record" && (
                 <p style={{ ...R_SUB, fontSize: 12, color: "#854F0B", marginTop: 6 }}>
-                  ระบบตรวจพบสัญญาณ GPS ที่ผิดปกติระหว่างเช็คชื่อ — กรุณาแจ้งอาจารย์ผู้สอนว่าระบบ GPS มีปัญหา
+                  {tr(
+                    "ระบบตรวจพบสัญญาณ GPS ที่ผิดปกติระหว่างเช็คชื่อ — กรุณาแจ้งอาจารย์ผู้สอนว่าระบบ GPS มีปัญหา",
+                    "An unusual GPS signal was detected — please tell your instructor there was a GPS problem."
+                  )}
                 </p>
               )}
             </div>
@@ -854,14 +960,17 @@ export default function CheckClient() {
               <p style={rTitle("#854F0B")}>GPS Not Verified</p>
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
               <p style={{ ...R_SUB, color: "#92400E" }}>
-                ระบบบันทึกการเช็คชื่อไว้แล้ว แต่ตำแหน่ง GPS ของคุณอยู่นอกรัศมีห้องเรียน
+                {tr("ระบบบันทึกการเช็คชื่อไว้แล้ว แต่ตำแหน่ง GPS ของคุณอยู่นอกรัศมีห้องเรียน", "Your check-in was recorded, but your GPS location is outside the classroom radius.")}
               </p>
               <p style={{ ...R_SUB, color: "#92400E" }}>
-                กรุณาแจ้งอาจารย์ผู้สอนเพื่อยืนยันการเข้าเรียน
+                {tr("กรุณาแจ้งอาจารย์ผู้สอนเพื่อยืนยันการเข้าเรียน", "Please ask your instructor to confirm your attendance.")}
               </p>
               {result?.distance_m !== undefined && (
                 <p style={{ ...R_DIST, color: "#854F0B", fontWeight: 600, marginTop: 8 }}>
-                  คุณอยู่ห่างจากห้องเรียน {result.distance_m} เมตร — ลองเดินเข้าใกล้ห้องเรียนแล้วให้อาจารย์ตรวจสอบอีกครั้ง
+                  {tr(
+                    `คุณอยู่ห่างจากห้องเรียน ${result.distance_m} เมตร — ลองเดินเข้าใกล้ห้องเรียนแล้วให้อาจารย์ตรวจสอบอีกครั้ง`,
+                    `You are ${result.distance_m} m from the classroom — move closer and ask your instructor to check again.`
+                  )}
                 </p>
               )}
             </div>
@@ -871,12 +980,12 @@ export default function CheckClient() {
           {state === "rate_limited" && (
             <div style={resultCard("amber")}>
               <ResultIcon type="clock" color="#854F0B" />
-              <p style={rTitle("#854F0B")}>กรุณารอสักครู่</p>
+              <p style={rTitle("#854F0B")}>{tr("กรุณารอสักครู่", "Please Wait a Moment")}</p>
               <p style={{ ...R_SUB, color: "#92400E" }}>
-                ระบบกำลังมีคนเช็คชื่อพร้อมกันจำนวนมาก — รอสักครู่แล้วลองใหม่อีกครั้ง
+                {tr("ระบบกำลังมีคนเช็คชื่อพร้อมกันจำนวนมาก — รอสักครู่แล้วลองใหม่อีกครั้ง", "Many people are checking in at once — wait a moment and try again.")}
               </p>
               <button onClick={reset} className="_ci-btn" style={{ ...BTN, marginTop: 12 }}>
-                ลองอีกครั้ง
+                {tr("ลองอีกครั้ง", "Try Again")}
               </button>
             </div>
           )}
@@ -889,7 +998,7 @@ export default function CheckClient() {
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
               {result?.checked_at && (
                 <p style={{ ...R_SUB, color: "#1e3a5f" }}>
-                  คุณเช็คชื่อคาบนี้ไปแล้วเมื่อ {fmt(result.checked_at)}
+                  {tr(`คุณเช็คชื่อคาบนี้ไปแล้วเมื่อ ${fmt(result.checked_at)}`, `You already checked in for this class at ${fmt(result.checked_at)}.`)}
                 </p>
               )}
             </div>
@@ -899,10 +1008,10 @@ export default function CheckClient() {
           {state === "already_gps_fail" && (
             <div style={resultCard("amber")}>
               <ResultIcon type="info" color="#854F0B" />
-              <p style={rTitle("#854F0B")}>Already Checked In — รอตรวจสอบ</p>
+              <p style={rTitle("#854F0B")}>{tr("Already Checked In — รอตรวจสอบ", "Already Checked In — Pending Review")}</p>
               {result?.student && <p style={R_NAME}>{result.student.firstname} {result.student.lastname}</p>}
               <p style={{ ...R_SUB, color: "#92400E" }}>
-                บันทึกไว้แล้ว — รออาจารย์ตรวจสอบกรณีตำแหน่ง GPS ไม่ผ่าน
+                {tr("บันทึกไว้แล้ว — รออาจารย์ตรวจสอบกรณีตำแหน่ง GPS ไม่ผ่าน", "Recorded — waiting for your instructor to review the failed GPS check.")}
               </p>
             </div>
           )}
@@ -913,11 +1022,21 @@ export default function CheckClient() {
               <ResultIcon type="user" color="#A32D2D" />
               <p style={rTitle("#A32D2D")}>Student Not Found</p>
               <p style={{ ...R_SUB, color: "#7f1d1d" }}>
-                รหัส <span style={{ fontFamily: "monospace" }}>{studentId}</span>{" "}
-                {isCombined ? "ไม่อยู่ในรายชื่อของวิชาที่กำลังเปิดเช็คชื่ออยู่ตอนนี้" : "ไม่อยู่ในรายชื่อวิชานี้"}
+                {tr("รหัส", "ID")} <span style={{ fontFamily: "monospace" }}>{studentId}</span>{" "}
+                {isCombined
+                  ? tr("ไม่อยู่ในรายชื่อของวิชาที่กำลังเปิดเช็คชื่ออยู่ตอนนี้", "isn't on the list of any class open for check-in right now")
+                  : tr("ไม่อยู่ในรายชื่อวิชานี้", "isn't on this class list")}
               </p>
+              {isCombined && openCourses?.length ? (
+                <p style={{ ...R_SUB, color: "#7f1d1d", marginTop: 4, fontWeight: 600 }}>
+                  {tr("เปิดอยู่", "Open now")}: {openCourses.map(courseText).join(", ")}
+                </p>
+              ) : null}
               <p style={{ ...R_SUB, color: "#7f1d1d", marginTop: 4 }}>
-                ตรวจสอบรหัสอีกครั้ง หรือติดต่ออาจารย์ผู้สอน
+                {isCombined
+                  ? tr("ตรวจรหัสอีกครั้ง — ถ้าวิชาของคุณยังไม่ถึงเวลา ให้เปิดลิงก์อีกครั้งตอนเริ่มคาบ หรือติดต่ออาจารย์ผู้สอน",
+                       "Check your ID — if your class hasn't started yet, open the link again when it does, or contact your instructor.")
+                  : tr("ตรวจสอบรหัสอีกครั้ง หรือติดต่ออาจารย์ผู้สอน", "Check your ID again, or contact your instructor.")}
               </p>
               <RetryBtn onClick={reset} />
             </div>
@@ -928,7 +1047,7 @@ export default function CheckClient() {
             <div style={resultCard("red")}>
               <ResultIcon type="x" color="#A32D2D" />
               <p style={rTitle("#A32D2D")}>Error</p>
-              <p style={{ ...R_SUB, color: "#7f1d1d" }}>กรุณาลองใหม่อีกครั้ง</p>
+              <p style={{ ...R_SUB, color: "#7f1d1d" }}>{tr("กรุณาลองใหม่อีกครั้ง", "Please try again.")}</p>
               <RetryBtn onClick={reset} />
             </div>
           )}
@@ -936,7 +1055,7 @@ export default function CheckClient() {
           {/* ── Footer ─────────────────────────────────────────────────── */}
           {(session || isManual) && (
             <p style={{ textAlign: "center", fontSize: 10, color: "#9ca3af", letterSpacing: "0.04em", margin: 0 }}>
-              Attendance System{session ? ` · ${session.courseId} · Sec.${session.section}` : ""}
+              Attendance System{footerCourse ? ` · ${footerCourse}` : ""}
             </p>
           )}
 
@@ -950,11 +1069,11 @@ export default function CheckClient() {
 
 /** Record-only GPS: location is collected if the phone gives it, but it never
  *  blocks or changes the check-in — so no permission walkthrough, no red error. */
-function SoftGpsNote({ status }: { status: GpsStatus }) {
+function SoftGpsNote({ status, tr }: { status: GpsStatus; tr: Tr }) {
   const text =
-    status === "loading" ? "กำลังขอตำแหน่ง (ไม่บังคับ)…"
-    : status === "ready" ? "📍 ได้ตำแหน่งแล้ว"
-    : "ไม่ได้ตำแหน่ง — ไม่เป็นไร เช็คชื่อได้ตามปกติ";
+    status === "loading" ? tr("กำลังขอตำแหน่ง (ไม่บังคับ)…", "Getting location (optional)…")
+    : status === "ready" ? tr("📍 ได้ตำแหน่งแล้ว", "📍 Location received")
+    : tr("ไม่ได้ตำแหน่ง — ไม่เป็นไร เช็คชื่อได้ตามปกติ", "No location — that's fine, you can still check in");
   return (
     <p style={{ fontSize: 11, color: "#9ca3af", margin: "0 0 16px", textAlign: "center" }}>
       {text}
@@ -962,19 +1081,25 @@ function SoftGpsNote({ status }: { status: GpsStatus }) {
   );
 }
 
-function GpsRow({ status, accuracy, showHelp, onToggleHelp, onRetry }: {
+function GpsRow({ status, accuracy, showHelp, onToggleHelp, onRetry, tr }: {
   status: GpsStatus;
   accuracy: number | null;
   showHelp: boolean;
   onToggleHelp: () => void;
   onRetry: () => void;
+  tr: Tr;
 }) {
   const cfg = {
-    loading:     { dot: "#854F0B", bg: "#fffbeb", label: "Getting Location...", sub: "\u0e23\u0e2d\u0e2a\u0e31\u0e01\u0e04\u0e23\u0e39\u0e48 \u0e23\u0e30\u0e1a\u0e1a\u0e01\u0e33\u0e25\u0e31\u0e07\u0e23\u0e30\u0e1a\u0e38\u0e15\u0e33\u0e41\u0e2b\u0e19\u0e48\u0e07\u0e02\u0e2d\u0e07\u0e04\u0e38\u0e13 (\u0e43\u0e19\u0e2d\u0e32\u0e04\u0e32\u0e23\u0e2d\u0e32\u0e08\u0e43\u0e0a\u0e49\u0e40\u0e27\u0e25\u0e32\u0e16\u0e36\u0e07 10-15 \u0e27\u0e34\u0e19\u0e32\u0e17\u0e35)", pulse: true },
-    ready:       { dot: "#3B6D11", bg: "#f0fdf4", label: `Location Ready${accuracy ? `  \u00b1${Math.round(accuracy)} m` : ""}`, sub: "\u0e1e\u0e23\u0e49\u0e2d\u0e21\u0e40\u0e0a\u0e47\u0e04\u0e0a\u0e37\u0e48\u0e2d", pulse: false },
-    denied:      { dot: "#A32D2D", bg: "#fff1f1", label: "Location Denied", sub: "\u0e01\u0e23\u0e38\u0e13\u0e32\u0e2d\u0e19\u0e38\u0e0d\u0e32\u0e15 Location \u0e43\u0e19\u0e01\u0e32\u0e23\u0e15\u0e31\u0e49\u0e07\u0e04\u0e48\u0e32\u0e40\u0e1a\u0e23\u0e32\u0e27\u0e4c\u0e40\u0e0b\u0e2d\u0e23\u0e4c", pulse: false },
-    unavailable: { dot: "#854F0B", bg: "#fffbeb", label: "Location Unavailable", sub: "\u0e2b\u0e32\u0e15\u0e33\u0e41\u0e2b\u0e19\u0e48\u0e07\u0e44\u0e21\u0e48\u0e2a\u0e33\u0e40\u0e23\u0e47\u0e08 \u2014 \u0e2a\u0e31\u0e0d\u0e0d\u0e32\u0e13 GPS \u0e2d\u0e48\u0e2d\u0e19\u0e2b\u0e23\u0e37\u0e2d\u0e43\u0e0a\u0e49\u0e40\u0e27\u0e25\u0e32\u0e19\u0e32\u0e19\u0e40\u0e01\u0e34\u0e19\u0e44\u0e1b \u0e25\u0e2d\u0e07\u0e02\u0e22\u0e31\u0e1a\u0e44\u0e1b\u0e43\u0e01\u0e25\u0e49\u0e2b\u0e19\u0e49\u0e32\u0e15\u0e48\u0e32\u0e07\u0e41\u0e25\u0e49\u0e27\u0e25\u0e2d\u0e07\u0e43\u0e2b\u0e21\u0e48", pulse: false },
-    unsupported: { dot: "#854F0B", bg: "#fffbeb", label: "Location Not Supported", sub: "\u0e40\u0e1a\u0e23\u0e32\u0e27\u0e4c\u0e40\u0e0b\u0e2d\u0e23\u0e4c\u0e19\u0e35\u0e49\u0e44\u0e21\u0e48\u0e23\u0e2d\u0e07\u0e23\u0e31\u0e1a\u0e01\u0e32\u0e23\u0e23\u0e30\u0e1a\u0e38\u0e15\u0e33\u0e41\u0e2b\u0e19\u0e48\u0e07 \u2014 \u0e25\u0e2d\u0e07\u0e40\u0e1b\u0e34\u0e14\u0e25\u0e34\u0e07\u0e01\u0e4c\u0e19\u0e35\u0e49\u0e43\u0e19 Chrome \u0e2b\u0e23\u0e37\u0e2d Safari \u0e41\u0e17\u0e19", pulse: false },
+    loading:     { dot: "#854F0B", bg: "#fffbeb", label: "Getting Location...", pulse: true,
+                   sub: tr("รอสักครู่ ระบบกำลังระบุตำแหน่งของคุณ (ในอาคารอาจใช้เวลาถึง 10-15 วินาที)", "Please wait — finding your location (can take 10-15 seconds indoors)") },
+    ready:       { dot: "#3B6D11", bg: "#f0fdf4", label: `Location Ready${accuracy ? `  \u00b1${Math.round(accuracy)} m` : ""}`, pulse: false,
+                   sub: tr("พร้อมเช็คชื่อ", "Ready to check in") },
+    denied:      { dot: "#A32D2D", bg: "#fff1f1", label: "Location Denied", pulse: false,
+                   sub: tr("กรุณาอนุญาต Location ในการตั้งค่าเบราว์เซอร์", "Please allow Location in your browser settings") },
+    unavailable: { dot: "#854F0B", bg: "#fffbeb", label: "Location Unavailable", pulse: false,
+                   sub: tr("หาตำแหน่งไม่สำเร็จ — สัญญาณ GPS อ่อนหรือใช้เวลานานเกินไป ลองขยับไปใกล้หน้าต่างแล้วลองใหม่", "Couldn't get a location — weak GPS signal or it took too long. Move near a window and try again.") },
+    unsupported: { dot: "#854F0B", bg: "#fffbeb", label: "Location Not Supported", pulse: false,
+                   sub: tr("เบราว์เซอร์นี้ไม่รองรับการระบุตำแหน่ง — ลองเปิดลิงก์นี้ใน Chrome หรือ Safari แทน", "This browser can't provide a location — try opening this link in Chrome or Safari.") },
   }[status];
 
   return (
@@ -994,9 +1119,20 @@ function GpsRow({ status, accuracy, showHelp, onToggleHelp, onRetry }: {
                 onClick={onToggleHelp}
                 style={{ fontSize: 11, color: "#185FA5", background: "none", border: "none", cursor: "pointer", padding: 0, marginTop: 6, display: "block" }}
               >
-                วิธีเปิดสิทธิ์เข้าถึงตำแหน่ง →
+                {tr("วิธีเปิดสิทธิ์เข้าถึงตำแหน่ง →", "How to allow location access →")}
               </button>
-              {showHelp && (
+              {showHelp && (tr("th", "en") === "en" ? (
+                <div style={{ marginTop: 8, padding: "10px 12px", backgroundColor: "white", borderRadius: 8, border: "0.5px solid #e5e7eb", fontSize: 11, color: "#374151", lineHeight: 1.7 }}>
+                  <strong>Tapped &quot;Allow&quot; but it still says Denied? (common on iPhone)</strong><br />
+                  iPhone has two permission levels that must both be on:<br />
+                  <strong>1. Whole device:</strong> Settings → Privacy &amp; Security → Location Services
+                  → turn on the top switch, then find Safari (or your browser) → set to &quot;While Using the App&quot;<br />
+                  <strong>2. This website:</strong> tap &quot;aA&quot; at the left of the address bar (with this page open)
+                  → Website Settings → Location → Allow — this <strong>overrides step 1</strong> if you denied this site before<br />
+                  <strong>3. Private browsing?</strong> Open the link in a normal tab instead<br />
+                  After fixing it, <strong>reload this page</strong> (button below) — Try Again alone won&apos;t pick up the new permission.
+                </div>
+              ) : (
                 <div style={{ marginTop: 8, padding: "10px 12px", backgroundColor: "white", borderRadius: 8, border: "0.5px solid #e5e7eb", fontSize: 11, color: "#374151", lineHeight: 1.7 }}>
                   <strong>ถ้ากด &quot;อนุญาต&quot; ไปแล้วแต่ยังขึ้น Denied (มักเจอใน iPhone):</strong><br />
                   บนไอโฟนมีสิทธิ์ 2 ชั้นที่ต้องเปิดพร้อมกัน — กด &quot;อนุญาต&quot; แค่ตอนเบราว์เซอร์ถามครั้งแรกอาจไม่พอ<br />
@@ -1007,12 +1143,12 @@ function GpsRow({ status, accuracy, showHelp, onToggleHelp, onRetry }: {
                   <strong>3. ถ้าเปิดในโหมดส่วนตัว (Private)</strong> ให้ลองเปิดลิงก์นี้ในแท็บปกติแทน<br />
                   แก้เสร็จแล้วต้อง<strong>โหลดหน้านี้ใหม่</strong> (กดปุ่มด้านล่าง) ไม่ใช่แค่กด Try Again เฉยๆ ถึงจะอ่านสิทธิ์ใหม่
                 </div>
-              )}
+              ))}
               <button
                 onClick={() => window.location.reload()}
                 style={{ fontSize: 11, color: "#374151", background: "white", border: "0.5px solid #d1d5db", borderRadius: 6, cursor: "pointer", padding: "5px 12px", marginTop: 8, display: "block" }}
               >
-                โหลดหน้านี้ใหม่
+                {tr("โหลดหน้านี้ใหม่", "Reload this page")}
               </button>
             </>
           )}
@@ -1021,12 +1157,12 @@ function GpsRow({ status, accuracy, showHelp, onToggleHelp, onRetry }: {
               onClick={onRetry}
               style={{ fontSize: 11, color: "#374151", background: "white", border: "0.5px solid #d1d5db", borderRadius: 6, cursor: "pointer", padding: "5px 12px", marginTop: 8, display: "block" }}
             >
-              ลองใหม่
+              {tr("ลองใหม่", "Retry")}
             </button>
           )}
           {(status === "denied" || status === "unavailable" || status === "unsupported") && (
             <p style={{ fontSize: 11, color: "#9ca3af", marginTop: 8, lineHeight: 1.5 }}>
-              กดเช็คชื่อต่อได้เลย — ระบบจะบันทึกไว้ให้อาจารย์ตรวจสอบภายหลังหากไม่มีพิกัด
+              {tr("กดเช็คชื่อต่อได้เลย — ระบบจะบันทึกไว้ให้อาจารย์ตรวจสอบภายหลังหากไม่มีพิกัด", "You can still check in — without a location, it's saved for your instructor to review.")}
             </p>
           )}
         </div>
