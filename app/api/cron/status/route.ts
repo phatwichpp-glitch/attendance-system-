@@ -30,12 +30,15 @@ async function tokenCounts(): Promise<Record<string, number> | null> {
 }
 
 export async function GET() {
-  const [{ lastTickAt, stale }, tokens] = await Promise.all([getSchedulerStatus(), tokenCounts()]);
+  const [{ lastTickAt, stale, inSchedule }, tokens] = await Promise.all([getSchedulerStatus(), tokenCounts()]);
   return NextResponse.json(
     {
       lastTickAt: lastTickAt ? new Date(lastTickAt).toISOString() : null,
       ageSeconds: lastTickAt ? Math.round((Date.now() - lastTickAt) / 1000) : null,
       stale,
+      // false = outside the cron's configured hours (06:00–20:59 Mon–Fri, Bangkok) —
+      // no ticks are expected then, so an old lastTickAt is normal.
+      inSchedule,
       // Admin accounts by Google-token health: "invalid" = auto-open is skipped for
       // that account until the teacher signs in again (Courses page shows a banner).
       tokens,
