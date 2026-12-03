@@ -405,11 +405,26 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
               </Section>
 
               <Section title="8b. แจ้งเตือนอาจารย์ (Notifications)" color="#185FA5">
-                <Step n="1">ไปที่เมนู <Chip>Notifications</Chip></Step>
-                <Step n="2">เชื่อมต่อ LINE — กด <Chip>สร้างรหัสเชื่อมต่อ</Chip> เพิ่มเพื่อนบอทของระบบ แล้วส่งรหัสเป็นข้อความหาบอทภายใน 15 นาที</Step>
-                <Step n="3">เมื่อเชื่อมสำเร็จ เปิด toggle แจ้งเตือนทาง LINE ได้เลย</Step>
-                <Step n="4">กด <Chip>ส่งข้อความ LINE ทดสอบ</Chip> เพื่อเช็คทันทีว่าข้อความส่งถึงจริง โดยไม่ต้องรอคาบเปิดอัตโนมัติครั้งถัดไป</Step>
-                <Step n="5">อีเมล (ทางเลือกเสริม) — กด <Chip>วิธีสมัครและตั้งค่า Resend</Chip> ในการ์ดอีเมลเพื่อดูขั้นตอนสมัครบัญชี Resend ของตัวเองแบบละเอียด แล้ววาง API Key ที่ได้</Step>
+                <p className="text-[12px] text-gray-600">เชื่อม LINE เพื่อรับ OTP ก่อนเริ่มคาบ (ทำครั้งเดียวต่อบัญชี Google — ถ้าเปลี่ยนไปใช้บัญชีอื่น ต้องเชื่อมใหม่):</p>
+                <Step n="1">กดเมนู <Chip>Notifications</Chip> ที่แถบด้านบน</Step>
+                <Shot src="/help/line-link-01.png" alt="เมนู Notifications" />
+                <Step n="2">การ์ด LINE → กด <Chip>สร้างรหัสเชื่อมต่อ</Chip></Step>
+                <Shot src="/help/line-link-02.png" alt="ปุ่มสร้างรหัสเชื่อมต่อ" />
+                <Step n="3">ได้รหัส 6 ตัว (ใช้ได้ 15 นาที) — เปิดหน้านี้ค้างไว้</Step>
+                <Shot src="/help/line-link-03.png" alt="รหัสเชื่อมต่อ 6 ตัว" />
+                <Step n="4">ในมือถือ เพิ่มเพื่อน LINE ชื่อ <strong>Attendance OTP</strong> (ID <strong>@891gjgdo</strong>) — สแกน QR ในภาพ หรือค้นหา ID ในแอป LINE · ถ้าเคยได้ OTP ทาง LINE แล้ว ข้ามขั้นนี้ได้</Step>
+                <Shot src="/help/line-link-04.png" alt="QR และ ID สำหรับเพิ่มเพื่อน Attendance OTP" />
+                <Step n="5">ในแอป LINE เปิดแชท Attendance OTP → พิมพ์รหัสจากขั้นที่ 3 → ส่ง</Step>
+                <Shot phone src="/help/line-link-05.png" alt="ภาพตัวอย่าง: พิมพ์รหัสส่งหา Attendance OTP ใน LINE" />
+                <Step n="6">บอทตอบว่า &quot;เชื่อมต่อบัญชี LINE กับ (อีเมลของคุณ) เรียบร้อยแล้ว ✓&quot; — ตรวจว่าอีเมลเป็นบัญชีที่ใช้เข้าระบบนี้</Step>
+                <Shot phone src="/help/line-link-06.png" alt="ภาพตัวอย่าง: บอทตอบว่าเชื่อมต่อเรียบร้อย" />
+                <Step n="7">กลับมาที่หน้า Notifications กด<strong>รีเฟรช</strong> → ขึ้น &quot;เชื่อมต่อบัญชี LINE แล้ว ✓&quot; สีเขียว และสวิตช์แจ้งเตือนเปิดให้เอง</Step>
+                <Step n="8">กด <Chip>ส่งข้อความ LINE ทดสอบ</Chip></Step>
+                <Shot src="/help/line-link-07.png" alt="สถานะเชื่อมแล้ว และปุ่มส่งข้อความทดสอบ" />
+                <Step n="9">ได้ข้อความทดสอบใน LINE = เชื่อมสำเร็จ ต่อไป OTP จะส่งมาทาง LINE ทุกครั้งที่ระบบเปิดคาบ</Step>
+                <Shot phone src="/help/line-link-08.png" alt="ภาพตัวอย่าง: ได้ข้อความทดสอบใน LINE" />
+                <Note>ภาพหน้าจอ LINE ข้างบนเป็นภาพจำลอง หน้าตาจริงในแอปต่างออกไป ถ้าบอทตอบว่า &quot;รหัสไม่ถูกต้องหรือหมดอายุ&quot; ให้กด <Chip>สร้างรหัสเชื่อมต่อ</Chip> ใหม่แล้วส่งอีกครั้ง</Note>
+                <Step n="•">อีเมล (ทางเลือกเสริม) — กด <Chip>วิธีสมัครและตั้งค่า Resend</Chip> ในการ์ดอีเมลเพื่อดูขั้นตอนสมัครบัญชี Resend ของตัวเองแบบละเอียด แล้ววาง API Key ที่ได้</Step>
                 <Note>แนะนำให้ใช้ LINE เป็นหลักเพราะตั้งค่าง่ายกว่า ส่วนอีเมลต้องสมัครบัญชี Resend ของตัวเองก่อน (ฟรี แต่มีขั้นตอนเพิ่ม) — ระบบจะแจ้งเตือนเฉพาะตอนเปิดคาบแบบอัตโนมัติเท่านั้น ไม่แจ้งตอนกดเปิดคาบเอง หลังเปิดคาบอัตโนมัติแต่ละครั้ง หน้า Notifications จะโชว์ผลการส่งล่าสุดให้เสมอ ทั้งตอนสำเร็จและตอนล้มเหลว</Note>
               </Section>
 
@@ -669,9 +684,10 @@ function Step({ n, children }: { n: string | number; children: React.ReactNode }
 }
 
 // Annotated screenshot (demo account) — click to open full size in a new tab.
-function Shot({ src, alt }: { src: string; alt: string }) {
+// `phone` = a portrait phone-screen image: keep it narrow instead of stretching it.
+function Shot({ src, alt, phone = false }: { src: string; alt: string; phone?: boolean }) {
   return (
-    <a href={src} target="_blank" rel="noopener" className="block my-2" title="กดเพื่อดูภาพเต็ม">
+    <a href={src} target="_blank" rel="noopener" className={`block my-2 ${phone ? "max-w-[260px] mx-auto" : ""}`} title="กดเพื่อดูภาพเต็ม">
       {/* eslint-disable-next-line @next/next/no-img-element -- static help image, no optimisation needed */}
       <img
         src={src}
