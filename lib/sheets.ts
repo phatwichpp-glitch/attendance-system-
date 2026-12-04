@@ -626,13 +626,7 @@ export async function upsertStudents(
   ]);
   const allRows = [...kept, ...newRows];
 
-  await sheets.spreadsheets.values.clear({ spreadsheetId, range: "students!A2:F" });
-  if (allRows.length > 0) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId, range: "students!A2:F",
-      valueInputOption: "RAW", requestBody: { values: allRows },
-    });
-  }
+  await rewriteDataRows(sheets, spreadsheetId, "students", "F", existing.length, allRows);
 }
 
 // ─── Sessions ─────────────────────────────────────────────────────────────────
@@ -1056,17 +1050,46 @@ async function deleteMatchingRows(
   const deleted = rows.length - kept.length;
   if (deleted === 0) return 0;
 
-  const sheetName = sheetRange.split("!")[0];
-  await sheets.spreadsheets.values.clear({ spreadsheetId, range: sheetRange });
-  if (kept.length > 0) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `${sheetName}!A2`,
-      valueInputOption: "RAW",
-      requestBody: { values: kept },
-    });
-  }
+  const [sheetName, a1] = sheetRange.split("!");
+  const lastCol = a1.match(/:([A-Z]+)$/)?.[1];
+  if (!lastCol) throw new Error(`deleteMatchingRows: range must look like "tab!A2:Z", got ${sheetRange}`);
+  await rewriteDataRows(sheets, spreadsheetId, sheetName, lastCol, rows.length, kept);
   return deleted;
+}
+
+const colWidth = (col: string) => [...col].reduce((n, ch) => n * 26 + (ch.charCodeAt(0) - 64), 0);
+
+/**
+ * Replaces a tab's data rows (row 2 onward, columns A..lastCol) with `rows` in
+ * ONE values.update: every row is padded to full width, and the rows left over
+ * from the old, longer data (`previousCount`) are blanked in that same call.
+ *
+ * This used to be values.clear followed by values.update. When the second call
+ * failed (timeout, quota, token expiry) the tab was left EMPTY — for the students
+ * tab that is every course's roster, for attendance every check-in. A single
+ * update either lands whole or not at all, so a failure now leaves the old rows.
+ */
+async function rewriteDataRows(
+  sheets: ReturnType<typeof getSheetsClient>,
+  spreadsheetId: string,
+  tab: string,
+  lastCol: string,
+  previousCount: number,
+  rows: unknown[][]
+): Promise<void> {
+  const width = colWidth(lastCol);
+  const total = Math.max(previousCount, rows.length);
+  if (total === 0) return;
+  const values = Array.from({ length: total }, (_, i) => {
+    const r = (rows[i] ?? []).slice(0, width).map((v) => (v == null ? "" : v));
+    return r.length < width ? [...r, ...Array(width - r.length).fill("")] : r;
+  });
+  await sheets.spreadsheets.values.update({
+    spreadsheetId,
+    range: `${tab}!A2:${lastCol}${total + 1}`,
+    valueInputOption: "RAW",
+    requestBody: { values },
+  });
 }
 
 // ─── Audit Log ────────────────────────────────────────────────────────────────
@@ -1242,15 +1265,7 @@ export async function deleteStudentById(
     return r;
   });
 
-  await sheets.spreadsheets.values.clear({ spreadsheetId, range: "students!A2:F" });
-  if (resequenced.length > 0) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: "students!A2",
-      valueInputOption: "RAW",
-      requestBody: { values: resequenced },
-    });
-  }
+  await rewriteDataRows(sheets, spreadsheetId, "students", "F", rows.length, resequenced);
   return true;
 }
 
@@ -1331,13 +1346,7 @@ export async function deleteCourseById(
     const rows = (res.data.values ?? []) as string[][];
     const kept = rows.filter((r) => !(r[0] === courseId && r[1] === section));
     if (kept.length < rows.length) {
-      await sheets.spreadsheets.values.clear({ spreadsheetId, range: "semester_config!A2:R" });
-      if (kept.length > 0) {
-        await sheets.spreadsheets.values.update({
-          spreadsheetId, range: "semester_config!A2", valueInputOption: "RAW",
-          requestBody: { values: kept },
-        });
-      }
+      await rewriteDataRows(sheets, spreadsheetId, "semester_config", "R", rows.length, kept);
     }
   } catch { /* ignore */ }
 }

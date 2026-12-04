@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run start` — run production build
 - `npm run lint` — ESLint (flat config, `eslint-config-next` core-web-vitals + typescript)
 
-There is no test suite/framework configured in this repo (no jest/vitest/playwright).
+There is no test suite/framework configured in this repo (no jest/vitest/playwright). One standalone check exists: `npm run test:import-safety` runs the real import routes + `lib/sheets.ts` against an in-memory Google Sheet (`scripts/import-safety/`) and proves re-importing a setup bundle or roster never touches the sessions/attendance/audit tabs or Redis (optional args: `<old-bundle.json> <new-bundle.json>` to seed from real files).
 
 Stack: Next.js 16 (App Router), React 19, NextAuth v5 beta, Tailwind v4. Note Next.js 16 renamed `middleware.ts` to `proxy.ts` — this repo uses [proxy.ts](proxy.ts).
 
