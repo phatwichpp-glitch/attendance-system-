@@ -20,7 +20,11 @@
 // one shared OTP (lib/scheduler.ts sharedOtpFor) are one meeting, so a device that
 // checked a student into CE364 can't check someone else into CE461 at the same 08:00.
 // Every manually opened session has its own OTP, so two manual sessions never share a
-// lock. No-OTP sessions fall back to the session id.
+// lock. No-OTP sessions have no code to share, so they are scoped by start time
+// instead: a combined no-OTP link serves several sessions (one per class) starting
+// together, and keying them by session id let one phone check A into CE364 and B into
+// CE461 at the same 08:00 (found 2026-12-04). Sessions without a start time fall back
+// to the session id.
 
 import { getRedis } from "@/lib/redis";
 import { DEVICE_BLOCK_ENABLED } from "@/lib/features";
@@ -52,10 +56,12 @@ export function parseDeviceId(v: unknown): string | null {
   return typeof v === "string" && UUID_RE.test(v) ? v.toLowerCase() : null;
 }
 
-type MeetingRef = Pick<Session, "session_id" | "date" | "otp" | "otp_enabled">;
+type MeetingRef = Pick<Session, "session_id" | "date" | "otp" | "otp_enabled" | "start_time">;
 
 function lockKey(spreadsheetId: string, s: MeetingRef, deviceId: string): string {
-  const meeting = s.otp_enabled !== false && s.otp ? `otp${s.otp}` : `sid${s.session_id}`;
+  const meeting = s.otp_enabled !== false && s.otp ? `otp${s.otp}`
+    : s.start_time ? `at${s.start_time}`
+    : `sid${s.session_id}`;
   return `attendance:devlock:${spreadsheetId}:${s.date}:${meeting}:${deviceId}`;
 }
 
@@ -98,7 +104,16 @@ async function blockingOwner(st: Store, key: string, studentId: string, ownerChe
   const cur = await st.get(key);
   if (!cur || cur.s === studentId) return null;
   if (Date.now() - cur.at < freshMs()) return cur;
-  return (await ownerCheckedIn({ studentId: cur.s, sessionId: cur.sess })) ? cur : null;
+  try {
+    return (await ownerCheckedIn({ studentId: cur.s, sessionId: cur.sess })) ? cur : null;
+  } catch (e) {
+    // The lock exists, so its owner really submitted from this device; a stale lock
+    // (owner's row deleted) is the rare case. When the sheet can't be read — typically
+    // Google's per-user read quota, which the teacher's own session page also spends —
+    // trust the lock rather than letting a second student through unnoticed.
+    console.error("[device-lock] owner check failed — keeping the lock", e);
+    return cur;
+  }
 }
 
 /** Preview: would this device be refused for `studentId`? Never claims. Fails open. */

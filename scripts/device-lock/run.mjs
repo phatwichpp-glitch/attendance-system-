@@ -1,0 +1,171 @@
+// "One device = one student per class meeting" (lib/device-lock.ts) end to end: runs the
+// REAL app/api/sheets/checkin route + lib/device-lock.ts + lib/session-store.ts against
+// the in-memory Google Sheet from scripts/import-safety (no Redis → device-lock's
+// in-process store). Synthetic students only; nothing leaves the process.
+//
+//   node scripts/device-lock/run.mjs      exit 0 = every assertion held
+
+import { createJiti } from "jiti";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import assert from "node:assert/strict";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "../..");
+const fakes = path.join(root, "scripts/import-safety");
+for (const k of ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN", "VERCEL"]) delete process.env[k];
+
+const jiti = createJiti(import.meta.url, {
+  alias: {
+    googleapis: path.join(fakes, "fake-googleapis.cjs"),
+    "@/auth": path.join(fakes, "fake-auth.cjs"),
+    "@/lib/redis": path.join(here, "null-redis.cjs"),
+    "@/": root + "/",
+  },
+  moduleCache: true,
+});
+const g = await jiti.import("googleapis");
+const fake = globalThis.__fakeSheets;
+const route = await jiti.import("@/app/api/sheets/checkin/route");
+const store = await jiti.import("@/lib/session-store");
+const { courseIndexEntry } = await jiti.import("@/lib/checkin-rules");
+
+// Simulated Google read quota: fail the Nth upcoming read of a tab.
+const values = g.google.sheets().spreadsheets.values;
+const realGet = values.get;
+let failPlan = null;
+values.get = async (args) => {
+  const tab = args.range.split("!")[0];
+  if (failPlan && failPlan.tab === tab && --failPlan.nth === 0) {
+    failPlan = null;
+    throw new Error("Quota exceeded for quota metric 'Read requests' (simulated)");
+  }
+  return realGet(args);
+};
+console.error = () => {}; // the route/lock log expected failures; keep the output readable
+
+const SHEET = "FAKE_SHEET";
+const today = new Date().toISOString().slice(0, 10);
+const A = "660000001", B = "660000002", C = "660000003";
+
+function sessionRow(id, course, otp, otpEnabled, start) {
+  return [id, course, "001", "1", today, otp, "18.79", "98.95", "1000", "15", "120",
+    new Date(Date.now() - 60_000).toISOString(), "", "", "", "FALSE", "1", "", "", "", "", "TRUE", start, "",
+    "FALSE", otpEnabled ? "TRUE" : "FALSE"];
+}
+
+async function reset() {
+  fake.tabs.clear();
+  fake.tabs.set("sessions", [["h"],
+    sessionRow("s-otp", "251363", "123456", true, "08:00"),
+    sessionRow("s-no1", "251364", "", false, "08:00"),
+    sessionRow("s-no2", "251461", "", false, "08:00"),
+    sessionRow("s-no3", "251461", "", false, "13:00")]);
+  fake.tabs.set("students", [["h"],
+    [A, "Anong", "Aa", "251363", "001", "1"], [B, "Boon", "Bb", "251363", "001", "2"],
+    [A, "Anong", "Aa", "251364", "001", "1"], [B, "Boon", "Bb", "251364", "001", "2"],
+    [C, "Chai", "Cc", "251461", "001", "1"]]);
+  for (const t of ["attendance", "audit_log", "courses", "semester_config"]) fake.tabs.set(t, [["h"]]);
+  failPlan = null;
+  const mk = (id, course, otpEnabled) => courseIndexEntry({ session_id: id, course_id: course, section: "001", period: "1",
+    opened_at: new Date(Date.now() - 60_000).toISOString(), otp_expire_min: 120, otp_enabled: otpEnabled, gps_mode: "off" });
+  await store.registerSession("s-otp", SHEET, "T", "123456", mk("s-otp", "251363", true));
+  await store.registerSession("s-no1", SHEET, "T", undefined, mk("s-no1", "251364", false));
+  await store.registerSession("s-no2", SHEET, "T", undefined, mk("s-no2", "251461", false));
+  await store.registerSession("s-no3", SHEET, "T", undefined);
+}
+
+async function post(body) {
+  const res = await route.POST(new Request("http://local/api/sheets/checkin", {
+    method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": `10.0.0.${caseNo}` }, body: JSON.stringify(body),
+  }));
+  const b = await res.json();
+  return `${res.status} ${b.error ?? (b.duplicate ? "duplicate" : b.preview ? "preview" : b.status)}`;
+}
+
+let n = 0;
+const newDevice = () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+const qr = (dev, sid, extra = {}) => ({ session_id: "s-otp", otp: "123456", spreadsheet_id: SHEET, student_id: sid, device_id: dev, ...extra });
+const link = (dev, sid, first, last, courses) => ({ courses, spreadsheet_id: SHEET, student_id: sid, firstname: first, lastname: last, device_id: dev });
+const L1 = [{ course_id: "251364", section: "001" }];
+const COMB = [{ course_id: "251364", section: "001" }, { course_id: "251461", section: "001" }];
+const cases = [];
+let caseNo = 0; // own IP per case: the route rate-limits 10 submissions/min per IP+student
+async function check(name, fn) {
+  caseNo++;
+  await reset();
+  process.env.DEVICE_LOCK_FRESH_MS = "30000";
+  try { await fn(); cases.push(`ok   ${name}`); }
+  catch (e) { cases.push(`FAIL ${name}\n     ${e.message.split("\n")[0]}`); process.exitCode = 1; }
+}
+
+await check("OTP link: same browser, B is refused at preview and at submit", async () => {
+  const X = newDevice();
+  assert.equal(await post(qr(X, A)), "200 present");
+  assert.equal(await post(qr(X, B, { preview: true })), "409 device_used");
+  assert.equal(await post(qr(X, B)), "409 device_used");
+  assert.equal(await post(qr(X, A)), "200 duplicate", "the owner re-checking still gets their record");
+});
+
+await check("typed OTP (bare /check): same browser, B is refused", async () => {
+  const X = newDevice();
+  assert.equal(await post({ otp: "123456", student_id: A, device_id: X }), "200 present");
+  assert.equal(await post({ otp: "123456", student_id: B, device_id: X }), "409 device_used");
+});
+
+await check("no-OTP course link: same browser, B is refused", async () => {
+  const X = newDevice();
+  assert.equal(await post(link(X, A, "Anong", "Aa", L1)), "200 present");
+  assert.equal(await post(link(X, B, "Boon", "Bb", L1)), "409 device_used");
+});
+
+await check("no-OTP COMBINED link, two classes open at 08:00: C into the other class is refused", async () => {
+  const X = newDevice();
+  assert.equal(await post(link(X, A, "Anong", "Aa", COMB)), "200 present");
+  assert.equal(await post(link(X, C, "Chai", "Cc", COMB)), "409 device_used");
+});
+
+await check("no-OTP, a later class of the same day is a different meeting", async () => {
+  const X = newDevice();
+  assert.equal(await post(link(X, A, "Anong", "Aa", L1)), "200 present");
+  assert.equal(await post({ session_id: "s-no3", spreadsheet_id: SHEET, student_id: C, firstname: "Chai", lastname: "Cc", device_id: X }), "200 present");
+});
+
+await check(">30 s later with a normal sheet read: still refused", async () => {
+  process.env.DEVICE_LOCK_FRESH_MS = "0";
+  const X = newDevice();
+  assert.equal(await post(qr(X, A)), "200 present");
+  assert.equal(await post(qr(X, B)), "409 device_used");
+});
+
+await check(">30 s later and the owner-check read hits Google's quota: still refused", async () => {
+  process.env.DEVICE_LOCK_FRESH_MS = "0";
+  const X = newDevice();
+  assert.equal(await post(qr(X, A)), "200 present");
+  failPlan = { tab: "attendance", nth: 1 }; // preview: the owner check is the only attendance read
+  assert.equal(await post(qr(X, B, { preview: true })), "409 device_used");
+  failPlan = { tab: "attendance", nth: 2 }; // submit: 1st read = duplicate check, 2nd = owner check
+  assert.equal(await post(qr(X, B)), "409 device_used");
+});
+
+await check("stale lock (owner's row deleted by the teacher) is taken over", async () => {
+  process.env.DEVICE_LOCK_FRESH_MS = "0";
+  const X = newDevice();
+  assert.equal(await post(qr(X, A)), "200 present");
+  fake.tabs.set("attendance", [["h"]]);
+  assert.equal(await post(qr(X, B)), "200 present");
+});
+
+await check("design limit (unchanged): another browser = another device id = allowed", async () => {
+  assert.equal(await post(qr(newDevice(), A)), "200 present");
+  assert.equal(await post(qr(newDevice(), B)), "200 present");
+});
+
+await check("fail-open (unchanged): a page that sends no device id is never blocked", async () => {
+  const X = newDevice();
+  assert.equal(await post(qr(X, A)), "200 present");
+  assert.equal(await post(qr("", B)), "200 present");
+});
+
+console.log(cases.join("\n"));
+process.exit(process.exitCode ?? 0);
