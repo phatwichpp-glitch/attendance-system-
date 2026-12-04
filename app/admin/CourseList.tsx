@@ -330,6 +330,7 @@ export default function CourseList() {
         {courses.map((c) => {
           const key = `${c.course_id}__${c.section}`;
           const st = stats[key];
+          const cfg = configs[key];
           const isMenuOpen = menuOpen === key;
 
           return (
@@ -346,8 +347,24 @@ export default function CourseList() {
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <p className="font-mono text-[11px]" style={{ color: "#5F5E5A" }}>{c.course_id}</p>
+                    {/* Display only: the course's Check-in Rules "Require OTP" setting,
+                        so a teacher can see at a glance which courses use an OTP.
+                        Hidden when the course has no Semester Settings yet. */}
+                    {cfg && (
+                      <span
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap"
+                        style={cfg.otp_enabled !== false
+                          ? { backgroundColor: "#E6F1FB", color: "#185FA5" }
+                          : { backgroundColor: "#f3f4f6", color: "#5F5E5A" }}
+                        title={cfg.otp_enabled !== false
+                          ? "วิชานี้ใช้ OTP — เปลี่ยนได้ที่ ⋯ → Semester Settings → Require OTP"
+                          : "วิชานี้ไม่ใช้ OTP (เช็คชื่อด้วยชื่อ-นามสกุล + รหัส) — เปลี่ยนได้ที่ ⋯ → Semester Settings → Require OTP"}
+                      >
+                        {cfg.otp_enabled !== false ? "OTP" : "ไม่ใช้ OTP"}
+                      </span>
+                    )}
                     {st?.open_session_id && (
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
                         style={{ backgroundColor: "#DCFCE7", color: "#166534" }}>

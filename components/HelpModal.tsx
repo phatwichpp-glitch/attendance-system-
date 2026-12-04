@@ -122,6 +122,7 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
               <FeatureGroup icon="🧩" title="กติกาการเช็คชื่อต่อวิชา (Check-in Rules)" color="#185FA5">
                 <Li>ตั้งที่การ์ด <strong>Check-in Rules</strong> ใน Semester Settings — มีผลกับทุกคาบของวิชานั้น ทั้งคาบที่เปิดอัตโนมัติ, Quick Open และเป็นค่าเริ่มต้นตอนเปิดคาบเอง</Li>
                 <Li><strong>Require OTP</strong> — ปิดได้: นักศึกษาเปิด<strong>ลิงก์ประจำวิชา</strong> (ลิงก์เดียวใช้ได้ทุกคาบ) แล้วกรอกชื่อ-นามสกุล + รหัสนักศึกษา ซึ่งต้องตรงกับรายชื่อในระบบ ไม่ต้องจด OTP บนกระดานอีก</Li>
+                <Li>การ์ดวิชาในหน้า Courses มีป้ายบอกว่าวิชานั้น <OtpBadge on /> หรือ <OtpBadge on={false} /> — วิธีเปิด/ปิด OTP ทีละวิชา ดูแท็บ <strong>คู่มือ</strong> หัวข้อแรก</Li>
                 <Li><strong>GPS Check</strong> 3 แบบ — <em>Enforce</em> (ไม่ผ่าน = GPS Fail แบบเดิม), <em>Record only</em> (เก็บตำแหน่งไว้ดูภายหลัง ไม่มีผลกับสถานะ ไม่มีใครค้างรอ approve), <em>Off</em> (ไม่ขอตำแหน่งเลย)</Li>
                 <Li><strong>Enable late status</strong> — ปิดได้ ทุกคนที่เช็คชื่อทันในเวลาที่เปิดรับนับเป็น Present</Li>
                 <Li>ระยะเวลาเปิดรับเช็คชื่อ (OTP Duration / Check-in Window) ใช้ค่าเดียวกัน — หมดเวลาแล้วระบบปิดคาบและบันทึกคนที่ไม่ได้เช็คชื่อเป็นขาดให้เอง</Li>
@@ -300,6 +301,8 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
           {/* ── คู่มือ ── */}
           {tab === "คู่มือ" && (
             <>
+              <OtpGuide />
+
               <Section title="1. นำเข้ารายชื่อนักศึกษา" color="#185FA5">
                 <Step n="1">ที่หน้า Courses กดปุ่ม <Chip>Import</Chip> มุมขวาบน (หรือปุ่มกลางจอถ้ายังไม่มีวิชาเลย) — อัปโหลด .xlsx, .xls, .csv จากเครื่อง หรือกด &quot;เลือกไฟล์จาก Google Drive&quot; ถ้ามี</Step>
                 <Step n="2">ถ้าเป็น format CMU ระบบจะอ่านรหัสวิชาและรายชื่อให้อัตโนมัติ</Step>
@@ -457,7 +460,7 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
               </Section>
 
               <Section title="8d. เช็คชื่อแบบไม่ใช้ OTP (ลิงก์ประจำวิชา)" color="#185FA5">
-                <Step n="1">Semester Settings → การ์ด <strong>Check-in Rules</strong> → ปิด <em>Require OTP</em> แล้วกด Save</Step>
+                <Step n="1">Semester Settings → การ์ด <strong>Check-in Rules</strong> → ปิด <em>Require OTP</em> แล้วกด <Chip>Save Semester Settings</Chip> (ขั้นตอนพร้อมภาพ ดูหัวข้อ &quot;อยากให้เช็คชื่อแบบมี OTP&quot; บนสุดของแท็บนี้ — ทำแบบเดียวกันแต่ปิดสวิตช์)</Step>
                 <Step n="2">คัดลอก <strong>Course Check-in Link</strong> จากการ์ดเดียวกัน ส่งเข้ากลุ่ม LINE ของรายวิชาครั้งเดียว (ปักหมุดไว้) — ใช้ได้ทุกคาบตลอดเทอม</Step>
                 <Step n="3">ทุกคาบ นักศึกษาเปิดลิงก์เดิม กรอกชื่อ-นามสกุล + รหัสนักศึกษา (ครั้งต่อไปเครื่องจะจำไว้ให้ แค่กด Check In)</Step>
                 <Step n="4">เช็คชื่อได้เฉพาะตอนที่คาบเปิดอยู่ (ภายใน Check-in Window) — นอกเวลานั้นลิงก์จะขึ้นว่า &quot;ยังไม่เปิดเช็คชื่อ&quot;</Step>
@@ -476,6 +479,13 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
           {/* ── FAQ ── */}
           {tab === "FAQ" && (
             <div className="space-y-3">
+              <FAQ q="อยากให้วิชาไหนเช็คชื่อแบบมี OTP / ไม่มี OTP ทำยังไง?">
+                ทำได้ 2 ทาง — (ก) นำเข้าไฟล์ตั้งค่า .json ล่าสุดจากผู้ดูแลระบบ ผ่านปุ่ม <Chip>Import</Chip> หรือ
+                (ข) ตั้งเองทีละวิชา: ปุ่ม <Chip>⋯</Chip> บนการ์ดวิชา → <Chip>Semester Settings</Chip> → สวิตช์{" "}
+                <strong>Require OTP</strong> → <Chip>Save Semester Settings</Chip> — ดูขั้นตอนพร้อมภาพที่แท็บ <strong>คู่มือ</strong>{" "}
+                หัวข้อแรก ดูได้ว่าวิชาไหนใช้ OTP จากป้าย <OtpBadge on /> / <OtpBadge on={false} /> บนการ์ดวิชาในหน้า Courses
+                มีผลตั้งแต่คาบถัดไป ข้อมูลเช็คชื่อเดิมไม่หาย
+              </FAQ>
               <FAQ q="นักศึกษาขึ้นกล่องแดงว่า “เครื่องนี้เช็คชื่อในคาบนี้ไปแล้ว”?">
                 ระบบให้ <strong>1 เครื่องเช็คชื่อได้ 1 คนต่อคาบ</strong> (คาบเรียนรวมที่ใช้ OTP ร่วมกันนับเป็นคาบเดียว) — ถ้าเครื่องนี้เช็คชื่อให้อีกคนไปแล้ว
                 คนถัดไปจะกด Check In ไม่ได้ ให้ใช้มือถือของตัวเอง ถ้านักศึกษาไม่มีเครื่อง อาจารย์เพิ่มชื่อเองได้ในหน้า session ·
@@ -652,6 +662,70 @@ export default function HelpModal({ onClose }: { onClose: () => void }) {
 
         </div>
       </div>
+    </div>
+  );
+}
+
+// Same look as the badge on each course card in app/admin/CourseList.tsx.
+function OtpBadge({ on }: { on: boolean }) {
+  return (
+    <span
+      className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap mx-0.5 align-middle"
+      style={on ? { backgroundColor: "#E6F1FB", color: "#185FA5" } : { backgroundColor: "#f3f4f6", color: "#5F5E5A" }}
+    >
+      {on ? "OTP" : "ไม่ใช้ OTP"}
+    </span>
+  );
+}
+
+// "I want OTP check-in" — written for teachers who aren't comfortable with tech:
+// two ways to switch it on (setup file vs. per course), how to tell it's on, and
+// what does / doesn't change. Steps mirror the real screens: ImportClient +
+// SetupBundleImport (way A), CourseList ⋯ menu → SemesterClient (way B).
+function OtpGuide() {
+  return (
+    <div className="rounded-xl p-4 space-y-3" style={{ backgroundColor: "#F3F8FD", border: "1px solid #B5D4F4" }}>
+      <div>
+        <p className="font-semibold text-[14px]" style={{ color: "#185FA5" }}>🔑 อยากให้เช็คชื่อแบบมี OTP</p>
+        <p className="text-[12px] text-gray-600 mt-1">
+          OTP คือรหัส 6 หลักที่เปลี่ยนทุกคาบ อาจารย์เขียนบนกระดาน (รหัสส่งมาทาง LINE ตอนระบบเปิดคาบ) นักศึกษาต้องกรอกรหัสนี้ถึงจะเช็คชื่อได้
+          — ทำได้ <strong>2 ทาง</strong> เลือกทางใดทางหนึ่ง ผลเหมือนกัน
+        </p>
+      </div>
+
+      <Section title="ทาง ก. นำเข้าไฟล์ตั้งค่า .json ล่าสุด (ทุกวิชาในไฟล์พร้อมกัน)" color="#185FA5">
+        <Step n="1">บันทึกไฟล์ .json ล่าสุดที่ได้รับจากผู้ดูแลระบบลงเครื่อง</Step>
+        <Step n="2">หน้า Courses กดปุ่ม <Chip>Import</Chip> มุมขวาบน → ลากไฟล์มาวางในกรอบเส้นประ (หรือกดในกรอบแล้วเลือกไฟล์)</Step>
+        <Step n="3">หน้าสรุปจะเขียนว่า <strong>เช็คชื่อ: ใช้ OTP</strong> — ถ้ามีกล่องแดงว่าวิชามีอยู่แล้ว ให้ติ๊ก <em>เข้าใจแล้ว ให้แทนที่รายชื่อเดิม</em> ช่องพิกัดห้องเรียนไม่บังคับ แล้วกด <Chip>Import ทั้งหมด (… วิชา)</Chip></Step>
+        <Step n="4">สำเร็จเมื่อขึ้นเครื่องหมายถูกสีเขียว &quot;นำเข้าเสร็จแล้ว — … วิชา/section รวม … คน&quot;</Step>
+      </Section>
+
+      <Section title="ทาง ข. เปิด/ปิด OTP ทีละวิชา (เลือกได้ว่าวิชาไหนมี/ไม่มี)" color="#185FA5">
+        <Step n="1">หน้า Courses → ที่การ์ดของวิชานั้น กดปุ่ม <Chip>⋯</Chip> (ข้างปุ่ม Quick Open / Open Session)</Step>
+        <Shot src="/help/otp-course-01.png" alt="กดปุ่ม ⋯ บนการ์ดวิชา" />
+        <Step n="2">เลือก <Chip>Semester Settings</Chip></Step>
+        <Shot src="/help/otp-course-02.png" alt="เลือก Semester Settings ในเมนู" />
+        <Step n="3">หาการ์ด <strong>Check-in Rules</strong> → กดสวิตช์ <strong>Require OTP</strong> ให้เป็น<strong>สีน้ำเงิน</strong> (= ใช้ OTP) · ถ้าไม่ต้องการ OTP ให้เป็นสีเทา</Step>
+        <Shot src="/help/otp-course-03.png" alt="สวิตช์ Require OTP ในการ์ด Check-in Rules" />
+        <Step n="4">เลื่อนลงล่างสุดของหน้า กด <Chip>Save Semester Settings</Chip></Step>
+        <Shot src="/help/otp-course-04.png" alt="ปุ่ม Save Semester Settings ล่างสุดของหน้า" />
+        <Step n="5">ขึ้นแถบเขียว <strong>บันทึกเรียบร้อยแล้ว</strong> = สำเร็จ → กด Courses (มุมซ้ายบน) กลับไปทำวิชาถัดไป แต่ละวิชา/section ตั้งแยกกัน</Step>
+        <Shot src="/help/otp-course-05.png" alt="แถบเขียว บันทึกเรียบร้อยแล้ว" />
+      </Section>
+
+      <Section title="จะรู้ได้อย่างไรว่าวิชานั้นใช้ OTP อยู่" color="#185FA5">
+        <Step n="•">หน้า Courses — การ์ดวิชามีป้าย <OtpBadge on /> = ใช้ OTP · <OtpBadge on={false} /> = เช็คชื่อด้วยชื่อ-นามสกุล + รหัสนักศึกษา</Step>
+        <Shot src="/help/otp-course-06.png" alt="ป้าย OTP และ ไม่ใช้ OTP บนการ์ดวิชา" />
+        <Step n="•">ข้อความ LINE ตอนระบบเปิดคาบ จะมีบรรทัด <strong>OTP: 123456 (ใช้ได้ถึง 08:55 น.)</strong> — ถ้าไม่ใช้ OTP จะเขียนว่า &quot;ไม่ใช้ OTP — นักศึกษาเช็คชื่อด้วยชื่อ-นามสกุล + รหัสนักศึกษา…&quot;</Step>
+      </Section>
+
+      <Note>
+        • <strong>มีผลตั้งแต่คาบถัดไป</strong> — คาบที่กำลังเปิดอยู่ตอนนี้ไม่เปลี่ยน<br />
+        • <strong>ข้อมูลเช็คชื่อเดิมไม่หาย</strong> ทั้งทาง ก. และ ข.<br />
+        • ลิงก์เช็คชื่อเดิมที่ปักหมุดในกลุ่ม LINE ใช้ต่อได้ — นักศึกษาแค่ต้องกรอก OTP เพิ่ม<br />
+        • ถ้า<strong>นำเข้าไฟล์ .json ภายหลัง</strong> ค่า Require OTP ที่ตั้งเองรายวิชา (รวมกติกาอื่นใน Check-in Rules) ของทุกวิชาในไฟล์ จะถูกแทนด้วยค่าในไฟล์ — ถ้าอยากให้บางวิชาต่างออกไป ให้ทำทาง ข. ซ้ำหลังนำเข้า<br />
+        • วิชาที่เรียนรวมห้องเดียวกันเวลาเดียวกัน ควรตั้งให้เหมือนกัน
+      </Note>
     </div>
   );
 }
