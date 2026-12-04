@@ -54,13 +54,21 @@ const trimRow = (row) => {
   return out;
 };
 
+function readRange(range) {
+  const { tab, r0, r1, c0, c1 } = parseRange(range);
+  const g = grid(tab);
+  const rows = g.slice(r0, r1 === Infinity ? undefined : r1 + 1).map((row) => trimRow(row.slice(c0, c1 + 1)));
+  while (rows.length && rows[rows.length - 1].length === 0) rows.pop();
+  return rows.length ? rows : undefined;
+}
+
 const values = {
   async get({ range }) {
-    const { tab, r0, r1, c0, c1 } = parseRange(range);
-    const g = grid(tab);
-    const rows = g.slice(r0, r1 === Infinity ? undefined : r1 + 1).map((row) => trimRow(row.slice(c0, c1 + 1)));
-    while (rows.length && rows[rows.length - 1].length === 0) rows.pop();
-    return { data: { values: rows.length ? rows : undefined } };
+    return { data: { values: readRange(range) } };
+  },
+  // One request, several ranges — what lib/sheets.ts getSessionView uses.
+  async batchGet({ ranges }) {
+    return { data: { valueRanges: ranges.map((range) => ({ range, values: readRange(range) })) } };
   },
   async update({ range, requestBody }) {
     const { tab, r0, c0 } = parseRange(range);

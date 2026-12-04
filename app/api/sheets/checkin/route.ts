@@ -12,6 +12,7 @@ import {
 import { lookupSession, lookupAllByOTP, lookupByCourse } from "@/lib/session-store";
 import { parseDeviceId, isDeviceBlocked, claimDevice, releaseDevice, type OwnerStillCheckedIn } from "@/lib/device-lock";
 import { calculateDistance } from "@/lib/haversine";
+import { isSheetsQuotaError, QUOTA_RETRY_AFTER_S } from "@/lib/sheets-quota";
 import {
   CourseIndexEntry,
   CourseRef,
@@ -506,6 +507,20 @@ export async function POST(req: NextRequest) {
     });
   } catch (err) {
     console.error("[checkin]", err);
+    if (isSheetsQuotaError(err)) {
+      // Google's per-user read/write quota (shared with the teacher's own pages) ran
+      // out — a minute-long limit, so tell the student to retry instead of a bare 500.
+      // "rate_limited" is what every check-in page (cached old ones too) already shows
+      // as the amber "please wait a moment and try again" card.
+      return NextResponse.json(
+        {
+          error: "rate_limited",
+          reason: "sheets_busy",
+          message: "ระบบเช็คชื่อมีผู้ใช้งานพร้อมกันจำนวนมาก ยังไม่ได้บันทึกการเช็คชื่อ กรุณารอประมาณ 20 วินาทีแล้วกดเช็คชื่ออีกครั้ง",
+        },
+        { status: 429, headers: { "Retry-After": String(QUOTA_RETRY_AFTER_S) } }
+      );
+    }
     return NextResponse.json({ error: "Check-in failed" }, { status: 500 });
   }
 }

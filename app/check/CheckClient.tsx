@@ -407,6 +407,9 @@ export default function CheckClient() {
   const fingerprintRef = useRef("");
   const gpuFingerprintRef = useRef("");
   const deviceIdRef = useRef("");
+  // Has the page learned its session (pre-check passed / manual mode)? A "busy, try
+  // again" on the pre-check itself needs a reload, not a return to an unloaded form.
+  const sessionLoadedRef = useRef(false);
   const gpsSamplesRef = useRef<{ lat: number; lng: number; accuracy: number }[]>([]);
   const clock = useClock(lang === "en" ? "en-GB" : "th-TH");
 
@@ -473,11 +476,12 @@ export default function CheckClient() {
     }
 
     // Manual mode doesn't know the session's GPS rule yet — ask up front as before.
-    if (isManual) { requestGps(); setState("ready"); return; }
+    if (isManual) { sessionLoadedRef.current = true; requestGps(); setState("ready"); return; }
 
     // QR / course link: learn the session's rules first, so an online (GPS off)
     // class never triggers a location prompt at all.
     const applySession = (info: PublicSessionInfo) => {
+      sessionLoadedRef.current = true;
       setSession({ courseId: info.course_id, period: info.period, section: info.section });
       const mode: GpsMode = info.gps_mode ?? "enforce";
       setOtpEnabled(info.otp_enabled !== false);
@@ -508,6 +512,7 @@ export default function CheckClient() {
       .then((d) => {
         if (d.error === "not_open") { setState("not_open"); return; }
         if (d.error === "session_expired") { setState("session_expired"); return; }
+        if (d.error === "rate_limited") { setState("rate_limited"); return; } // Google quota — retry shortly
         if (d.valid && d.session) {
           applySession(d.session as PublicSessionInfo);
           setState("ready");
@@ -1031,9 +1036,10 @@ export default function CheckClient() {
               <ResultIcon type="clock" color="#854F0B" />
               <p style={rTitle("#854F0B")}>{tr("กรุณารอสักครู่", "Please Wait a Moment")}</p>
               <p style={{ ...R_SUB, color: "#92400E" }}>
-                {tr("ระบบกำลังมีคนเช็คชื่อพร้อมกันจำนวนมาก — รอสักครู่แล้วลองใหม่อีกครั้ง", "Many people are checking in at once — wait a moment and try again.")}
+                {tr("ยังไม่ได้บันทึกการเช็คชื่อ — ระบบกำลังมีคนเช็คชื่อพร้อมกันจำนวนมาก รอประมาณ 20 วินาทีแล้วกดลองอีกครั้ง", "Not checked in yet — many people are checking in at once. Wait about 20 seconds and try again.")}
               </p>
-              <button onClick={reset} className="_ci-btn" style={{ ...BTN, marginTop: 12 }}>
+              {/* Keep what was typed; before the session loaded, reload the page instead. */}
+              <button onClick={() => (sessionLoadedRef.current ? backToForm() : window.location.reload())} className="_ci-btn" style={{ ...BTN, marginTop: 12 }}>
                 {tr("ลองอีกครั้ง", "Try Again")}
               </button>
             </div>

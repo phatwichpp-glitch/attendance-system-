@@ -19,6 +19,7 @@ import { getPeriodLabel } from "@/lib/period-utils";
 import { todayLocalISO } from "@/lib/local-date";
 import { useClock } from "@/lib/hooks/useClock";
 import { courseCheckinPath, resolveGpsMode } from "@/lib/checkin-rules";
+import { useVisiblePoll, type PollOutcome } from "@/lib/visible-poll";
 
 interface Data {
   session: Session;
@@ -173,9 +174,10 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
   const [showReopenSettings, setShowReopenSettings] = useState(false);
   const [reopenForm, setReopenForm] = useState({ radius_m: 200, late_after_min: 15, otp_expire_min: 15, late_enabled: true });
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (): Promise<PollOutcome> => {
     try {
       const res = await fetch(`/api/sheets/session/${sessionId}`);
+      if (res.status === 429) return "busy"; // Google quota — poll slower, check-ins first
       if (!res.ok) return;
       const d: Data = await res.json();
       setData(d);
@@ -185,11 +187,9 @@ export default function SessionClient({ sessionId }: { sessionId: string }) {
     }
   }, [sessionId]);
 
-  useEffect(() => {
-    fetchData();
-    const t = setInterval(fetchData, 5000);
-    return () => clearInterval(t);
-  }, [fetchData]);
+  // Every 5 s while this tab is visible, one Sheets read each (lib/visible-poll.ts):
+  // the teacher's read quota is shared with the students' check-ins.
+  useVisiblePoll(fetchData);
 
   // Restore conflict banner dismiss state from sessionStorage
   useEffect(() => {

@@ -1,11 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
-import {
-  initializeSpreadsheet,
-  getSessionById,
-  getStudents,
-  getAttendanceForSession,
-} from "@/lib/sheets";
+import { initializeSpreadsheet, getSessionView } from "@/lib/sheets";
+import { isSheetsQuotaError, QUOTA_RETRY_AFTER_S } from "@/lib/sheets-quota";
 import { registerSession } from "@/lib/session-store";
 import { buildDeviceConflicts } from "@/lib/conflict-detection";
 
@@ -20,11 +16,10 @@ export async function GET(
   try {
     const { sessionId } = await params;
     const spreadsheetId = await initializeSpreadsheet(session.access_token);
-    const sessionData = await getSessionById(
-      session.access_token,
-      spreadsheetId,
-      sessionId
-    );
+    // One Sheets read for the whole page (this route is polled every few seconds by
+    // the session page and the projector — see lib/visible-poll.ts).
+    const view = await getSessionView(session.access_token, spreadsheetId, sessionId);
+    const sessionData = view.session;
     if (!sessionData) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
@@ -34,25 +29,8 @@ export async function GET(
       await registerSession(sessionId, spreadsheetId, session.access_token, sessionData.otp);
     }
 
-    // Fetch linked session if this is a two-check-in double period
-    let linked_session = null;
-    if (sessionData.linked_session_id) {
-      linked_session = await getSessionById(
-        session.access_token,
-        spreadsheetId,
-        sessionData.linked_session_id
-      );
-    }
-
-    const [students, attendance] = await Promise.all([
-      getStudents(
-        session.access_token,
-        spreadsheetId,
-        sessionData.course_id,
-        sessionData.section
-      ),
-      getAttendanceForSession(session.access_token, spreadsheetId, sessionId),
-    ]);
+    const linked_session = view.linkedSession;
+    const { students, attendance } = view;
 
     const attMap = new Map(attendance.map((a) => [a.student_id, a]));
     const studentList = students
@@ -62,15 +40,8 @@ export async function GET(
     // Build device conflict groups (confirmed: same fingerprint/GPU hash; possible: same IP + close time/GPS)
     const device_conflicts = buildDeviceConflicts(attendance);
 
-    // For Part 2 sessions: fetch Part 1 attendance for comparison panel
-    let part1_attendance = null;
-    if (sessionData.part_number === 2 && sessionData.linked_session_id) {
-      part1_attendance = await getAttendanceForSession(
-        session.access_token,
-        spreadsheetId,
-        sessionData.linked_session_id
-      );
-    }
+    // For Part 2 sessions: Part 1 attendance for the comparison panel
+    const part1_attendance = view.part1Attendance;
 
     return NextResponse.json({
       session: sessionData,
@@ -82,6 +53,14 @@ export async function GET(
     });
   } catch (err) {
     console.error("[session GET]", err);
+    if (isSheetsQuotaError(err)) {
+      // Google's per-user read quota — the page backs off (lib/visible-poll.ts) so the
+      // students' check-ins, which share this quota, get it first.
+      return NextResponse.json(
+        { error: "sheets_busy" },
+        { status: 429, headers: { "Retry-After": String(QUOTA_RETRY_AFTER_S) } }
+      );
+    }
     return NextResponse.json(
       { error: "Failed to fetch session" },
       { status: 500 }

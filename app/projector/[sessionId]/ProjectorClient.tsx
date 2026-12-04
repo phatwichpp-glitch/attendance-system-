@@ -7,6 +7,7 @@ import { Session, StudentWithAttendance } from "@/types";
 import { getPeriodLabel } from "@/lib/period-utils";
 import { useClock } from "@/lib/hooks/useClock";
 import { courseCheckinPath } from "@/lib/checkin-rules";
+import { useVisiblePoll, type PollOutcome } from "@/lib/visible-poll";
 
 type Mode = "projector" | "ipad";
 
@@ -71,9 +72,10 @@ export default function ProjectorClient({ sessionId }: { sessionId: string }) {
     });
   }, []);
 
-  const fetchData = useCallback(async () => {
+  const fetchData = useCallback(async (): Promise<PollOutcome> => {
     try {
       const res = await fetch(`/api/sheets/session/${sessionId}`);
+      if (res.status === 429) return "busy"; // Google quota — poll slower, check-ins first
       if (!res.ok) return;
       const d: Data = await res.json();
 
@@ -103,11 +105,8 @@ export default function ProjectorClient({ sessionId }: { sessionId: string }) {
     } catch {}
   }, [sessionId, generateQR]);
 
-  useEffect(() => {
-    fetchData();
-    const t = setInterval(fetchData, 5000);
-    return () => clearInterval(t);
-  }, [fetchData]);
+  // Every 5 s while visible (one Sheets read each), paused while the tab is hidden.
+  useVisiblePoll(fetchData);
 
   // Countdown
   useEffect(() => {

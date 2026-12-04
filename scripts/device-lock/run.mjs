@@ -206,6 +206,40 @@ await check("stale lock (owner's row deleted by the teacher) is taken over", asy
   assert.equal(await post(qr(X, B)), "200 present");
 });
 
+// Google's quota on the check-in itself: the student must get a Thai "try again" (the
+// page's rate_limited card), not a bare 500 — and nothing half-done that blocks the retry.
+async function postFull(body) {
+  const res = await route.POST(new Request("http://local/api/sheets/checkin", {
+    method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": `10.0.0.${caseNo}` }, body: JSON.stringify(body),
+  }));
+  return { status: res.status, retryAfter: res.headers.get("retry-after"), body: await res.json() };
+}
+const THAI = /^[^A-Za-z]*[\u0E00-\u0E7F]/; // starts in Thai
+
+await check("Google read quota during a check-in → 429 rate_limited + Thai retry message; the retry succeeds", async () => {
+  const X = newDevice();
+  for (const tab of ["sessions", "students", "attendance"]) {
+    failPlan = { tab, nth: 1 };
+    const r = await postFull(qr(X, A));
+    assert.equal(r.status, 429, `quota on the ${tab} read`);
+    assert.equal(r.body.error, "rate_limited");
+    assert.match(r.body.message, THAI);
+    assert.equal(r.retryAfter, "20");
+  }
+  assert.equal(await post(qr(X, A)), "200 present");
+});
+
+await check("Google write quota on the attendance append → 429, the device lock is released, the retry succeeds", async () => {
+  const X = newDevice();
+  const realAppend = values.append;
+  values.append = async () => { values.append = realAppend; throw Object.assign(new Error("Quota exceeded for quota metric 'Write requests' (simulated)"), { status: 429 }); };
+  const r = await postFull(qr(X, A));
+  assert.equal(r.status, 429);
+  assert.equal(r.body.error, "rate_limited");
+  assert.equal(await post(qr(X, A)), "200 present");
+  assert.equal(await post(qr(X, B)), "409 device_used", "and the lock still protects the device afterwards");
+});
+
 await check("design limit (unchanged): another browser = another device id = allowed", async () => {
   assert.equal(await post(qr(newDevice(), A)), "200 present");
   assert.equal(await post(qr(newDevice(), B)), "200 present");

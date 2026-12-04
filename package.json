@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "test:import-safety": "node scripts/import-safety/run.mjs",
-    "test:device-lock": "node scripts/device-lock/run.mjs"
+    "test:device-lock": "node scripts/device-lock/run.mjs",
+    "test:session-poll": "node scripts/session-poll/run.mjs"
   },
   "dependencies": {
     "@types/leaflet": "^1.9.21",

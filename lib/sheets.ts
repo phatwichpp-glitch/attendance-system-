@@ -762,6 +762,55 @@ export async function getAttendanceForSession(
     .map(rowToAttendance);
 }
 
+/** Everything the teacher's session page / projector shows, from ONE Sheets read
+ *  request (values.batchGet over sessions + students + attendance) instead of the
+ *  3–5 separate reads it used to take. Those pages poll every few seconds on the
+ *  teacher's own token — the same per-user read quota (60/min) the students'
+ *  check-ins spend — so each poll must cost as little as possible. */
+export async function getSessionView(
+  accessToken: string,
+  spreadsheetId: string,
+  sessionId: string
+): Promise<{
+  session: Session | null;
+  linkedSession: Session | null;
+  students: Student[];
+  attendance: AttendanceRecord[];
+  part1Attendance: AttendanceRecord[] | null;
+}> {
+  const sheets = getSheetsClient(accessToken);
+  const res = await sheets.spreadsheets.values.batchGet({
+    spreadsheetId,
+    ranges: ["sessions!A2:Z", "students!A2:F", "attendance!A2:Z"],
+  });
+  const [sessRows, studentRows, attRows] = [0, 1, 2].map(
+    (i) => (res.data.valueRanges?.[i]?.values ?? []) as string[][]
+  );
+  const sessions = sessRows.map(rowToSession);
+  const session = sessions.find((s) => s.session_id === sessionId) ?? null;
+  if (!session) {
+    return { session: null, linkedSession: null, students: [], attendance: [], part1Attendance: null };
+  }
+  const linkedSession = session.linked_session_id
+    ? sessions.find((s) => s.session_id === session.linked_session_id) ?? null
+    : null;
+  const students = studentRows
+    .map((r) => ({
+      student_id: r[0] ?? "",
+      firstname: r[1] ?? "",
+      lastname: r[2] ?? "",
+      course_id: r[3] ?? "",
+      section: r[4] ?? "",
+      order_num: parseInt(r[5] ?? "0", 10),
+    }))
+    .filter((s) => s.course_id === session.course_id && (!session.section || s.section === session.section));
+  const attendance = attRows.filter((r) => r[1] === sessionId).map(rowToAttendance);
+  const part1Attendance = session.part_number === 2 && session.linked_session_id
+    ? attRows.filter((r) => r[1] === session.linked_session_id).map(rowToAttendance)
+    : null;
+  return { session, linkedSession, students, attendance, part1Attendance };
+}
+
 // Unfiltered read, for callers that need to join against attendance_id (e.g. the
 // audit log, which only stores entity_id — see app/api/sheets/audit/route.ts).
 export async function getAllAttendance(
