@@ -16,15 +16,18 @@
 //   • a lock whose owner no longer has a check-in row (wrong ID typed, teacher deleted
 //     or marked the row absent) is stale and gets taken over — see isStale below
 //
-// "Class meeting" scope: same teacher spreadsheet + date + OTP. Classes combined under
-// one shared OTP (lib/scheduler.ts sharedOtpFor) are one meeting, so a device that
-// checked a student into CE364 can't check someone else into CE461 at the same 08:00.
-// Every manually opened session has its own OTP, so two manual sessions never share a
-// lock. No-OTP sessions have no code to share, so they are scoped by start time
-// instead: a combined no-OTP link serves several sessions (one per class) starting
-// together, and keying them by session id let one phone check A into CE364 and B into
-// CE461 at the same 08:00 (found 2026-12-04). Sessions without a start time fall back
-// to the session id.
+// "Class meeting" scope: same teacher spreadsheet + date + class start time. One
+// teacher's classes that start at the same date+time are one room — sections and
+// courses taught together, each with its own roster (e.g. Mon 08:00 = CE364 sec 1 +
+// sec 2 + CE461) — so a device that checked a student into CE364 can't check someone
+// else into CE461 at the same 08:00, whichever way they got there: a shared OTP
+// (lib/scheduler.ts sharedOtpFor), separately opened sessions with their own OTPs, a
+// combined no-OTP link, or a mix of OTP and no-OTP classes. Keying no-OTP sessions by
+// session id let one phone check A into CE364 and B into CE461 (found 2026-12-04).
+// The spreadsheet id keeps the scope inside one teacher's account: another teacher's
+// class that happens to start at 08:00 too is a different spreadsheet, so never shares
+// a lock. Sessions without a start time (rows from before start_time existed) fall back
+// to the OTP, then to the session id.
 
 import { getRedis } from "@/lib/redis";
 import { DEVICE_BLOCK_ENABLED } from "@/lib/features";
@@ -58,9 +61,16 @@ export function parseDeviceId(v: unknown): string | null {
 
 type MeetingRef = Pick<Session, "session_id" | "date" | "otp" | "otp_enabled" | "start_time">;
 
+/** "8:00" / "08:00" / "08:00:00" → "08:00"; anything else → null. */
+function normStart(t: string | undefined): string | null {
+  const m = typeof t === "string" ? t.trim().match(/^(\d{1,2}):(\d{2})/) : null;
+  return m ? `${m[1].padStart(2, "0")}:${m[2]}` : null;
+}
+
 function lockKey(spreadsheetId: string, s: MeetingRef, deviceId: string): string {
-  const meeting = s.otp_enabled !== false && s.otp ? `otp${s.otp}`
-    : s.start_time ? `at${s.start_time}`
+  const start = normStart(s.start_time);
+  const meeting = start ? `at${start}`
+    : s.otp_enabled !== false && s.otp ? `otp${s.otp}`
     : `sid${s.session_id}`;
   return `attendance:devlock:${spreadsheetId}:${s.date}:${meeting}:${deviceId}`;
 }
