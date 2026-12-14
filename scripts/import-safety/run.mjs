@@ -219,6 +219,22 @@ await scenario("roster file (.xlsx / Google Drive) — ข้ามการต�
   otherCourseKept();
 });
 
+// A teacher who turned OTP off for a course must not get it back by re-importing
+// that course's roster (the Import form used to default to OTP on and overwrote it).
+await scenario("roster re-import keeps a course's OTP off / GPS record / late off", async () => {
+  const row = fake.tabs.get("semester_config").find((r) => r[0] === xlsxCourse.course_id && r[1] === xlsxCourse.section);
+  row[15] = "FALSE"; row[16] = "record"; row[17] = "FALSE";
+  const { otp_enabled, gps_mode, late_enabled, ...noRules } = bundleImportBody(newBundle, xlsxCourse, null).semester_config;
+  assert.ok((await post(importRoute, { ...xlsxBody, semester_config: noRules })).ok);
+  const after = rows("semester_config").find((r) => r[0] === xlsxCourse.course_id && r[1] === xlsxCourse.section);
+  assert.deepEqual([after[15], after[16], after[17]], ["FALSE", "record", "FALSE"], "check-in rules were reset by a re-import");
+  // an explicitly sent rule still wins
+  assert.ok((await post(importRoute, { ...xlsxBody, semester_config: { ...noRules, otp_enabled: true } })).ok);
+  const again = rows("semester_config").find((r) => r[0] === xlsxCourse.course_id && r[1] === xlsxCourse.section);
+  assert.deepEqual([again[15], again[16], again[17]], ["TRUE", "record", "FALSE"]);
+  otherCourseKept();
+});
+
 // Before the rewriteDataRows fix, upsertStudents did values.clear then
 // values.update: if the update failed, the students tab was left EMPTY (every
 // course's roster). Now one update either lands or nothing changes.

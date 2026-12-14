@@ -146,6 +146,22 @@ export default function ImportClient() {
       .then((r) => (r.ok ? r.json() : { students: [] }))
       .then((d) => { if (!cancelled) setExistingRoster(d.students ?? []); })
       .catch(() => { if (!cancelled) setExistingRoster([]); });
+    // A course that already exists keeps its check-in rules (OTP / GPS / late):
+    // show them in the form instead of the new-course defaults, so re-importing
+    // a roster can't silently turn OTP back on.
+    fetch(`/api/sheets/semester-config/${encodeURIComponent(parsed.course_id)}?section=${encodeURIComponent(parsed.section)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        const c = d?.config;
+        if (cancelled || !c) return;
+        setSemester((s) => ({
+          ...s,
+          otp_enabled: c.otp_enabled !== false,
+          gps_mode: c.gps_mode ?? "enforce",
+          late_enabled: c.late_enabled !== false,
+        }));
+      })
+      .catch(() => { /* keep defaults; the server also keeps existing rules when none are sent */ });
     return () => { cancelled = true; };
   }, [parsed?.course_id, parsed?.section]);
 

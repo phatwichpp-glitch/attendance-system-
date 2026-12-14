@@ -5,6 +5,7 @@ import {
   upsertCourse,
   upsertStudents,
   upsertSemesterConfig,
+  getSemesterConfig,
 } from "@/lib/sheets";
 import { Course, Student, SemesterConfig } from "@/types";
 
@@ -54,8 +55,20 @@ export async function POST(req: NextRequest) {
     );
 
     if (body.semester_config) {
+      // Re-importing a roster must not silently reset a course's check-in rules
+      // (OTP / GPS / late): when the caller leaves a rule out, keep what the course
+      // already has. Only a rule sent explicitly changes it.
+      const existing = await getSemesterConfig(
+        session.access_token, spreadsheetId, body.course_id, body.section
+      );
+      const given = body.semester_config;
       const sc: SemesterConfig = {
-        ...body.semester_config,
+        ...given,
+        ...(existing && {
+          otp_enabled: given.otp_enabled ?? existing.otp_enabled,
+          gps_mode: given.gps_mode ?? existing.gps_mode,
+          late_enabled: given.late_enabled ?? existing.late_enabled,
+        }),
         course_id: body.course_id,
         section: body.section,
         created_at: now.toISOString(),
