@@ -392,6 +392,9 @@ export default function CheckClient() {
   // Session rules, learned from the pre-check. Manual mode can't know them until
   // submit, so it keeps the original assumptions (OTP on, GPS enforced).
   const [otpEnabled, setOtpEnabled]   = useState(true);
+  // False until the pre-check has answered — before that (and when it answers "closed")
+  // we don't know whether the class uses an OTP, so messages must not mention one.
+  const [rulesKnown, setRulesKnown]   = useState(false);
   const [gpsMode, setGpsMode]         = useState<GpsMode>("enforce");
   const [gpsStatus, setGpsStatus]     = useState<GpsStatus>("loading");
   const [gpsCoords, setGpsCoords]     = useState<{ lat: number; lng: number } | null>(null);
@@ -485,6 +488,7 @@ export default function CheckClient() {
       setSession({ courseId: info.course_id, period: info.period, section: info.section });
       const mode: GpsMode = info.gps_mode ?? "enforce";
       setOtpEnabled(info.otp_enabled !== false);
+      setRulesKnown(true);
       setGpsMode(mode);
       if (mode !== "off") requestGps();
       if (isCourseLink && info.otp_enabled === false) {
@@ -750,11 +754,13 @@ export default function CheckClient() {
               <p style={rTitle("#A32D2D")}>Session Closed</p>
               <p style={R_SUB}>
                 {state === "session_expired"
-                  ? isCourseLink && !otpEnabled
+                  ? isCourseLink && !(rulesKnown && otpEnabled)
                     ? tr("หมดเวลาเช็คชื่อของคาบนี้แล้ว", "Check-in for this class has closed.")
                     : tr("คาบเรียนนี้ปิดแล้ว หรือรหัส OTP หมดอายุ", "This class is closed, or the OTP has expired.")
                   : isManual ? tr("ไม่พบรหัส OTP นี้ หรือยังไม่มีคาบเรียนที่เปิดอยู่", "This OTP wasn't found, or no class is open right now.")
-                  : isCourseLink ? tr("รหัส OTP ไม่ถูกต้อง หรือลิงก์นี้ไม่ถูกต้อง", "Wrong OTP, or this link isn't valid.")
+                  : isCourseLink ? (rulesKnown && otpEnabled
+                    ? tr("รหัส OTP ไม่ถูกต้อง หรือลิงก์นี้ไม่ถูกต้อง", "Wrong OTP, or this link isn't valid.")
+                    : tr("ลิงก์นี้ไม่ถูกต้อง หรือยังไม่มีคาบเรียนที่เปิดอยู่", "This link isn't valid, or no class is open right now."))
                   : tr("QR code อาจหมดอายุหรือไม่ถูกต้อง", "This QR code may have expired or isn't valid.")}
               </p>
               <p style={{ ...R_SUB, marginTop: 4 }}>{tr("กรุณาติดต่ออาจารย์ผู้สอน", "Please contact your instructor.")}</p>
