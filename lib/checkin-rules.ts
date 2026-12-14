@@ -137,3 +137,26 @@ export function namesMatch(
   const singlePart = !(roster.firstname ?? "").trim() || !(roster.lastname ?? "").trim();
   return singlePart && expected.length >= 2 && typed.includes(expected);
 }
+
+// ─── Import form / check page helpers (pure, so scripts/import-safety can test them) ──
+
+export type ImportRulesState = "pending" | "unknown" | "new" | "known";
+
+/** The check-in rules the Import page may send. Only when the course's existing
+ *  rules were loaded into the form ("known") or the course has none yet ("new") —
+ *  otherwise they are left out, and the server keeps the course's existing rules
+ *  instead of overwriting them with the form's defaults. */
+export function importRulesPayload(
+  state: ImportRulesState,
+  form: { otp_enabled: boolean; gps_mode: GpsMode; late_enabled: boolean }
+): { otp_enabled?: boolean; gps_mode?: GpsMode; late_enabled?: boolean } {
+  return state === "known" || state === "new"
+    ? { otp_enabled: form.otp_enabled, gps_mode: form.gps_mode, late_enabled: form.late_enabled }
+    : {};
+}
+
+/** A course link (c=…) that has lost its sid — cut off when copied or forwarded.
+ *  Anything without c= (a deliberate Manual Check-In, a QR link) is never "incomplete". */
+export function isIncompleteCourseLink(p: { sessionId: string; otp: string; courseCount: number; sid: string }): boolean {
+  return !p.sessionId && !p.otp && p.courseCount > 0 && !p.sid;
+}

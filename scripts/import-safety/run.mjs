@@ -224,7 +224,7 @@ await scenario("roster file (.xlsx / Google Drive) — ข้ามการต�
 await scenario("roster re-import keeps a course's OTP off / GPS record / late off", async () => {
   const row = fake.tabs.get("semester_config").find((r) => r[0] === xlsxCourse.course_id && r[1] === xlsxCourse.section);
   row[15] = "FALSE"; row[16] = "record"; row[17] = "FALSE";
-  const { otp_enabled, gps_mode, late_enabled, ...noRules } = bundleImportBody(newBundle, xlsxCourse, null).semester_config;
+  const noRules = Object.fromEntries(Object.entries(bundleImportBody(newBundle, xlsxCourse, null).semester_config).filter(([k]) => !["otp_enabled", "gps_mode", "late_enabled"].includes(k)));
   assert.ok((await post(importRoute, { ...xlsxBody, semester_config: noRules })).ok);
   const after = rows("semester_config").find((r) => r[0] === xlsxCourse.course_id && r[1] === xlsxCourse.section);
   assert.deepEqual([after[15], after[16], after[17]], ["FALSE", "record", "FALSE"], "check-in rules were reset by a re-import");
@@ -234,6 +234,32 @@ await scenario("roster re-import keeps a course's OTP off / GPS record / late of
   assert.deepEqual([again[15], again[16], again[17]], ["TRUE", "record", "FALSE"]);
   otherCourseKept();
 });
+
+// The Import page's client logic (pure helpers): rules are only sent once known.
+{
+  const { importRulesPayload, isIncompleteCourseLink } = await jiti.import(path.join(root, "lib/checkin-rules.ts"));
+  const form = { otp_enabled: true, gps_mode: "enforce", late_enabled: true };
+  try {
+    for (const st of ["pending", "unknown"]) assert.deepEqual(importRulesPayload(st, form), {}, `${st}: rules must not be sent`);
+    assert.deepEqual(importRulesPayload("known", { ...form, otp_enabled: false }).otp_enabled, false);
+    assert.equal(importRulesPayload("new", form).gps_mode, "enforce");
+    // end to end: lookup failed -> nothing sent -> a course with OTP off stays off
+    seed();
+    const row = fake.tabs.get("semester_config").find((r) => r[0] === xlsxCourse.course_id && r[1] === xlsxCourse.section);
+    row[15] = "FALSE";
+    const sc = { ...Object.fromEntries(Object.entries(bundleImportBody(newBundle, xlsxCourse, null).semester_config).filter(([k]) => !["otp_enabled", "gps_mode", "late_enabled"].includes(k))), ...importRulesPayload("unknown", form) };
+    assert.ok((await post(importRoute, { ...xlsxBody, semester_config: sc })).ok);
+    assert.equal(rows("semester_config").find((r) => r[0] === xlsxCourse.course_id && r[1] === xlsxCourse.section)[15], "FALSE");
+    // check page: only a course link (c=) without sid is "incomplete"
+    const L = (o) => isIncompleteCourseLink({ sessionId: "", otp: "", courseCount: 0, sid: "", ...o });
+    assert.equal(L({ courseCount: 1 }), true);
+    assert.equal(L({ courseCount: 1, sid: "x" }), false);
+    assert.equal(L({}), false, "plain /check must stay Manual Check-In");
+    assert.equal(L({ otp: "123456" }), false);
+    assert.equal(L({ sessionId: "s", courseCount: 1 }), false);
+    console.log("PASS  import rules only sent when known · incomplete course link detected, Manual Check-In untouched");
+  } catch (e) { failures++; console.log(`FAIL  import rules / incomplete link\n      ${e.message}`); }
+}
 
 // Before the rewriteDataRows fix, upsertStudents did values.clear then
 // values.update: if the update failed, the students tab was left EMPTY (every

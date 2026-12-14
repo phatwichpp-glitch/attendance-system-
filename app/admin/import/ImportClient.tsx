@@ -1,4 +1,5 @@
 "use client";
+import { importRulesPayload, type ImportRulesState } from "@/lib/checkin-rules";
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Spinner from "@/components/Spinner";
@@ -44,6 +45,11 @@ export default function ImportClient() {
   const [mapping, setMapping] = useState<ColMapping>({ studentId: 0, firstname: 1, lastname: 2 });
   const [manualInfo, setManualInfo] = useState({ course_id: "", title: "", section: "", lecturer: "" });
   const [semester, setSemester] = useState<SemesterFormState>({ ...DEFAULT_SEMESTER_FORM });
+  // Do we know this course's existing check-in rules? "pending" = still loading,
+  // "unknown" = the lookup failed, "new" = no config yet, "known" = loaded into the form.
+  // Unless known/new, the rules are left out of the import so the server keeps the
+  // course's existing ones instead of overwriting them with the form defaults.
+  const [rulesState, setRulesState] = useState<ImportRulesState>("pending");
   const [autoDetected, setAutoDetected] = useState(false);
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
@@ -142,6 +148,15 @@ export default function ImportClient() {
   useEffect(() => {
     if (!parsed?.course_id || !parsed?.section) return;
     let cancelled = false;
+    // A different course than the previous file: back to the new-course defaults, so
+    // the last course's rules can't leak into this one.
+    setRulesState("pending");
+    setSemester((s) => ({
+      ...s,
+      otp_enabled: DEFAULT_SEMESTER_FORM.otp_enabled,
+      gps_mode: DEFAULT_SEMESTER_FORM.gps_mode,
+      late_enabled: DEFAULT_SEMESTER_FORM.late_enabled,
+    }));
     fetch(`/api/sheets/students?course_id=${encodeURIComponent(parsed.course_id)}&section=${encodeURIComponent(parsed.section)}`)
       .then((r) => (r.ok ? r.json() : { students: [] }))
       .then((d) => { if (!cancelled) setExistingRoster(d.students ?? []); })
@@ -152,16 +167,19 @@ export default function ImportClient() {
     fetch(`/api/sheets/semester-config/${encodeURIComponent(parsed.course_id)}?section=${encodeURIComponent(parsed.section)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        const c = d?.config;
-        if (cancelled || !c) return;
+        if (cancelled) return;
+        if (!d) { setRulesState("unknown"); return; }
+        const c = d.config;
+        if (!c) { setRulesState("new"); return; }
         setSemester((s) => ({
           ...s,
           otp_enabled: c.otp_enabled !== false,
           gps_mode: c.gps_mode ?? "enforce",
           late_enabled: c.late_enabled !== false,
         }));
+        setRulesState("known");
       })
-      .catch(() => { /* keep defaults; the server also keeps existing rules when none are sent */ });
+      .catch(() => { if (!cancelled) setRulesState("unknown"); });
     return () => { cancelled = true; };
   }, [parsed?.course_id, parsed?.section]);
 
@@ -195,9 +213,7 @@ export default function ImportClient() {
           default_lat: semester.default_lat,
           default_lng: semester.default_lng,
           auto_open_lead_min: semester.auto_open_lead_min,
-          otp_enabled: semester.otp_enabled,
-          gps_mode: semester.gps_mode,
-          late_enabled: semester.late_enabled,
+          ...importRulesPayload(rulesState, semester),
         } : undefined,
       };
       const res = await fetch("/api/sheets/import", {

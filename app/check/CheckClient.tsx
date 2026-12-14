@@ -1,4 +1,5 @@
 "use client";
+import { isIncompleteCourseLink } from "@/lib/checkin-rules";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
 import { CheckInState, GpsMode } from "@/types";
@@ -372,7 +373,11 @@ export default function CheckClient() {
   const pairsKey     = JSON.stringify(coursePairs);
   const isCombined   = coursePairs.length > 1;
   const isCourseLink = !sessionId && coursePairs.length > 0 && !!sid;
-  const isManual  = !sessionId && !otp && !isCourseLink;
+  // A course link (c=…) that lost its sid — e.g. cut off when copied or forwarded —
+  // is clearly *not* a manual check-in: say so instead of showing an OTP field.
+  // Links without any c= keep the deliberate Manual Check-In behaviour.
+  const linkIncomplete = isIncompleteCourseLink({ sessionId, otp, courseCount: coursePairs.length, sid });
+  const isManual  = !sessionId && !otp && !isCourseLink && !linkIncomplete;
   const langParam = sp.get("lang");
 
   const [lang, setLang]               = useState<Lang>(langParam === "en" ? "en" : "th");
@@ -478,6 +483,8 @@ export default function CheckClient() {
       } catch { /* storage unavailable */ }
     }
 
+    if (linkIncomplete) return; // nothing to look up — the card below explains
+
     // Manual mode doesn't know the session's GPS rule yet — ask up front as before.
     if (isManual) { sessionLoadedRef.current = true; requestGps(); setState("ready"); return; }
 
@@ -534,8 +541,8 @@ export default function CheckClient() {
   // Which inputs this check-in needs. The OTP is typed in manual mode and on a
   // course link whose session uses one (QR links carry it in the URL); a no-OTP
   // course link instead asks for the student's name, matched against the roster.
-  const showOtpField   = isManual || (isCourseLink && otpEnabled);
-  const showNameFields = isCourseLink && !otpEnabled;
+  const showOtpField   = isManual || (isCourseLink && rulesKnown && otpEnabled);
+  const showNameFields = isCourseLink && rulesKnown && !otpEnabled;
 
   // Name preview — once the ID (and OTP when typed) is complete, resolve the
   // student's name so they can confirm it's really them before submitting.
@@ -643,7 +650,12 @@ export default function CheckClient() {
     }
   };
 
-  const reset = () => { setStudentId(""); setManualOtp(""); setResult(null); setState("ready"); };
+  const reset = () => {
+    // A course link whose pre-check never answered doesn't know the class's rules
+    // yet — start over (re-run the pre-check) rather than show a form built on guesses.
+    if (isCourseLink && !rulesKnown) { window.location.reload(); return; }
+    setStudentId(""); setManualOtp(""); setResult(null); setState("ready");
+  };
   // Back to the form with everything still filled in — for a typo in the name.
   const backToForm = () => { setResult(null); setState("ready"); };
   const fmt   = (iso: string) => lang === "en"
@@ -738,7 +750,18 @@ export default function CheckClient() {
           )}
 
           {/* ── Loading (pre-check) ─────────────────────────────────────── */}
-          {state === "loading" && (
+          {/* ── Course link without its sid (cut off) ───────────────────── */}
+          {linkIncomplete && (
+            <div style={resultCard("amber")}>
+              <ResultIcon type="x" color="#854F0B" />
+              <p style={rTitle("#854F0B")}>{tr("ลิงก์ไม่ครบ", "Incomplete link")}</p>
+              <p style={{ ...R_SUB, color: "#92400E" }}>
+                {tr("ลิงก์เช็คชื่อนี้ถูกตัดท้ายหรือคัดลอกไม่ครบ กรุณาขอลิงก์ใหม่จากอาจารย์ผู้สอน แล้วเปิดลิงก์ทั้งเส้น", "This check-in link was cut off or copied incompletely. Please ask your instructor for the link again and open the whole link.")}
+              </p>
+            </div>
+          )}
+
+          {!linkIncomplete && state === "loading" && (
             <div style={CARD}>
               <div style={{ textAlign: "center", padding: "40px 0" }}>
                 <SpinEl size={32} />
