@@ -1070,10 +1070,13 @@ export async function handleAdminSummary(
   const p = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
     ? (rawBody as Record<string, unknown>)
     : {};
-  const spreadsheetId =
-    typeof p.spreadsheetId === "string" && p.spreadsheetId.trim().length > 0
-      ? p.spreadsheetId.trim()
-      : null;
+  // Absent = the admin's global summary. Present but blank/non-string is a
+  // caller bug and must never widen to every tenant.
+  const requested = p.spreadsheetId;
+  if (requested !== undefined && (typeof requested !== "string" || !requested.trim())) {
+    throw new OpValidationError("invalid_spreadsheet_id");
+  }
+  const spreadsheetId = typeof requested === "string" ? requested.trim() : null;
 
   const teachersRes = spreadsheetId
     ? await db

@@ -71,9 +71,10 @@ type OpOptions = { timeoutMs: number; bypassEnabledFlag: boolean };
 // The only tab that may legitimately not exist yet.
 function isMissingOptionalTab(tab: SheetTabName, err: unknown): boolean {
   if (tab !== "audit_log") return false;
-  const e = err as { code?: unknown; status?: unknown; message?: string };
-  const status = Number(e?.code ?? e?.status ?? 400);
-  return status === 400 && String(e?.message).includes("Unable to parse range");
+  // A real HTTP 400 is required: an error without a status is never "no tab".
+  const e = err as { code?: unknown; status?: unknown; response?: { status?: unknown }; message?: string };
+  const is400 = e?.status === 400 || e?.code === 400 || e?.response?.status === 400;
+  return is400 && String(e?.message).includes("Unable to parse range");
 }
 
 async function readSheet(

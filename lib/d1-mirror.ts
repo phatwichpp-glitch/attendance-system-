@@ -12,6 +12,7 @@
 //     `attendance:d1:inflight` and removes them only after D1 (or the dead-letter
 //     list) has accepted them; a crashed claim is requeued after 2 minutes.
 
+import { createHash } from "crypto";
 import { after } from "next/server";
 import { getRedis } from "@/lib/redis";
 import { getD1TimeoutMs, isD1Enabled, sendD1Op } from "@/lib/d1-client";
@@ -31,6 +32,7 @@ export const D1_REV_KEY_PREFIX = "attendance:d1:rev:";
 export const D1_STALE_INFLIGHT_MS = 120_000;
 export const D1_MAX_EVENT_AGE_MS = D1_RETRY_TTL_S * 1000;
 const MIN_CALL_BUDGET_MS = 500;
+const MIN_FETCH_TIMEOUT_MS = 200;
 const ROWS_PER_EVENT = 200;
 
 export interface D1RetryEvent {
@@ -52,6 +54,8 @@ export interface D1MirrorMeta {
   spreadsheetId: string;
   tabName: string;
   entityKey?: string;
+  /** Revision already reserved by the caller (before it read what it sends). */
+  sourceRev?: number;
 }
 
 export interface FlushRetryResult {
@@ -66,75 +70,186 @@ export interface FlushRetryResult {
   timedOut?: boolean;
 }
 
-/** The slice of the Upstash client the queue uses. */
+// Queue layout: retry / dead-letter are lists; inflight and lease are hashes
+// keyed by a per-claim fencing id. Every transition is one Lua script (atomic),
+// so a claim that was taken back can no longer ack or move the item.
+
+// Push at the head, trim to the cap and count exactly what the trim removed.
+const PUSH_SCRIPT = `-- d1:push
+local over = redis.call('LPUSH', KEYS[1], ARGV[1]) - tonumber(ARGV[2])
+if over > 0 then
+  redis.call('LTRIM', KEYS[1], 0, tonumber(ARGV[2]) - 1)
+  redis.call('INCRBY', KEYS[2], over)
+end
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return over`;
+
+const CLAIM_SCRIPT = `-- d1:claim
+local raw = redis.call('RPOP', KEYS[1])
+if not raw then return false end
+redis.call('HSET', KEYS[2], ARGV[1], raw)
+redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+redis.call('EXPIRE', KEYS[3], ARGV[3])
+return raw`;
+
+const ACK_SCRIPT = `-- d1:ack
+redis.call('HDEL', KEYS[2], ARGV[1])
+return redis.call('HDEL', KEYS[1], ARGV[1])`;
+
+// Claim -> retry or dead-letter, only while this claim still owns the item.
+const MOVE_SCRIPT = `-- d1:move
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
+local over = redis.call('LPUSH', KEYS[3], ARGV[2]) - tonumber(ARGV[3])
+if over > 0 then
+  redis.call('LTRIM', KEYS[3], 0, tonumber(ARGV[3]) - 1)
+  redis.call('INCRBY', KEYS[4], over)
+end
+redis.call('EXPIRE', KEYS[3], ARGV[4])
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+return 1`;
+
+// Expired leases go back to the tail (claimed next). Not trimmed: that would
+// cut the recovered item itself; the next head push restores the cap.
+const REQUEUE_SCRIPT = `-- d1:requeue
+local n = 0
+for _, id in ipairs(redis.call('HKEYS', KEYS[1])) do
+  local at = tonumber(redis.call('HGET', KEYS[2], id) or '0')
+  if tonumber(ARGV[1]) - at >= tonumber(ARGV[2]) then
+    redis.call('RPUSH', KEYS[3], redis.call('HGET', KEYS[1], id))
+    redis.call('HDEL', KEYS[1], id)
+    redis.call('HDEL', KEYS[2], id)
+    n = n + 1
+  end
+end
+if n > 0 then redis.call('EXPIRE', KEYS[3], ARGV[3]) end
+return n`;
+
 interface QueueStore {
-  lpush(key: string, value: string): Promise<number>;
-  rpush(key: string, value: string): Promise<number>;
-  ltrim(key: string, start: number, stop: number): Promise<unknown>;
-  expire(key: string, seconds: number): Promise<unknown>;
-  lmove(from: string, to: string, fromEnd: "right", toEnd: "left"): Promise<unknown>;
-  lrem(key: string, count: number, value: string): Promise<unknown>;
-  lrange(key: string, start: number, stop: number): Promise<unknown[]>;
-  hset(key: string, fields: Record<string, number>): Promise<unknown>;
-  hget(key: string, field: string): Promise<unknown>;
-  hdel(key: string, field: string): Promise<unknown>;
-  incrby(key: string, by: number): Promise<number>;
-  get(key: string): Promise<unknown>;
+  push(key: string, value: string, cap: number, ttlS: number): Promise<void>;
+  claim(claimId: string): Promise<string | null>;
+  ack(claimId: string): Promise<void>;
+  /** False when the claim no longer owns the item (nothing was written). */
+  move(claimId: string, key: string, value: string, cap: number, ttlS: number): Promise<boolean>;
+  requeueStale(maxAgeMs: number): Promise<number>;
+  dropped(): Promise<number>;
+}
+
+/** Upstash parses JSON replies; turn them back into a string. */
+const asRaw = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+
+function redisStore(redis: NonNullable<ReturnType<typeof getRedis>>): QueueStore {
+  const run = (script: string, keys: string[], args: unknown[]) =>
+    redis.eval(script, keys, args.map(String));
+  return {
+    async push(key, value, cap, ttlS) {
+      await run(PUSH_SCRIPT, [key, D1_DROPPED_KEY], [value, cap, ttlS]);
+    },
+    async claim(claimId) {
+      const v = await run(
+        CLAIM_SCRIPT,
+        [D1_RETRY_KEY, D1_INFLIGHT_KEY, D1_LEASE_KEY],
+        [claimId, Date.now(), D1_RETRY_TTL_S]
+      );
+      return v ? asRaw(v) : null;
+    },
+    async ack(claimId) {
+      await run(ACK_SCRIPT, [D1_INFLIGHT_KEY, D1_LEASE_KEY], [claimId]);
+    },
+    async move(claimId, key, value, cap, ttlS) {
+      const moved = await run(
+        MOVE_SCRIPT,
+        [D1_INFLIGHT_KEY, D1_LEASE_KEY, key, D1_DROPPED_KEY],
+        [claimId, value, cap, ttlS]
+      );
+      return Number(moved) === 1;
+    },
+    async requeueStale(maxAgeMs) {
+      return Number(
+        await run(
+          REQUEUE_SCRIPT,
+          [D1_INFLIGHT_KEY, D1_LEASE_KEY, D1_RETRY_KEY],
+          [Date.now(), maxAgeMs, D1_RETRY_TTL_S]
+        )
+      );
+    },
+    async dropped() {
+      return Number((await redis.get(D1_DROPPED_KEY)) ?? 0);
+    },
+  };
 }
 
 // In-process fallback used ONLY when D1 fails and Upstash Redis is not
-// configured (local dev). Never touched when D1 succeeds or is disabled.
+// configured (local dev). Each method is synchronous, hence atomic.
 const memLists = new Map<string, string[]>();
-const memHash = new Map<string, number>();
-const memCounters = new Map<string, number>();
+const memInflight = new Map<string, { raw: string; claimedAt: number }>();
+let memDropped = 0;
 const memList = (key: string) => {
   let list = memLists.get(key);
   if (!list) memLists.set(key, (list = []));
   return list;
 };
+function memPush(key: string, value: string, cap: number) {
+  const list = memList(key);
+  list.unshift(value);
+  if (list.length > cap) memDropped += list.splice(cap).length;
+}
 const memoryStore: QueueStore = {
-  lpush: async (k, v) => memList(k).unshift(v),
-  rpush: async (k, v) => memList(k).push(v),
-  ltrim: async (k, start, stop) => memLists.set(k, memList(k).slice(start, stop + 1)),
-  expire: async () => 1,
-  lmove: async (from, to) => {
-    const v = memList(from).pop();
-    if (v !== undefined) memList(to).unshift(v);
-    return v ?? null;
+  async push(key, value, cap) {
+    memPush(key, value, cap);
   },
-  lrem: async (k, _count, v) => {
-    const i = memList(k).indexOf(v);
-    if (i >= 0) memList(k).splice(i, 1);
+  async claim(claimId) {
+    const raw = memList(D1_RETRY_KEY).pop();
+    if (raw === undefined) return null;
+    memInflight.set(claimId, { raw, claimedAt: Date.now() });
+    return raw;
   },
-  lrange: async (k) => [...memList(k)],
-  hset: async (k, fields) => {
-    for (const [f, v] of Object.entries(fields)) memHash.set(`${k}:${f}`, v);
+  async ack(claimId) {
+    memInflight.delete(claimId);
   },
-  hget: async (k, f) => memHash.get(`${k}:${f}`) ?? null,
-  hdel: async (k, f) => memHash.delete(`${k}:${f}`),
-  incrby: async (k, by) => {
-    const next = (memCounters.get(k) ?? 0) + by;
-    memCounters.set(k, next);
-    return next;
+  async move(claimId, key, value, cap) {
+    if (!memInflight.delete(claimId)) return false;
+    memPush(key, value, cap);
+    return true;
   },
-  get: async (k) => memCounters.get(k) ?? null,
+  async requeueStale(maxAgeMs) {
+    let n = 0;
+    for (const [id, { raw, claimedAt }] of memInflight) {
+      if (Date.now() - claimedAt < maxAgeMs) continue;
+      memList(D1_RETRY_KEY).push(raw);
+      memInflight.delete(id);
+      n++;
+    }
+    return n;
+  },
+  async dropped() {
+    return memDropped;
+  },
 };
 
-const store = (): QueueStore => (getRedis() as unknown as QueueStore | null) ?? memoryStore;
+const store = (): QueueStore => {
+  const redis = getRedis();
+  return redis ? redisStore(redis) : memoryStore;
+};
 
 export function getMemoryD1Queues(): { retry: string[]; inflight: string[]; deadLetter: string[] } {
   return {
     retry: memList(D1_RETRY_KEY),
-    inflight: memList(D1_INFLIGHT_KEY),
+    inflight: [...memInflight.values()].map((c) => c.raw),
     deadLetter: memList(D1_DEADLETTER_KEY),
   };
 }
 
 export function clearMemoryD1Queues(): void {
   memLists.clear();
-  memHash.clear();
-  memCounters.clear();
+  memInflight.clear();
+  memDropped = 0;
 }
+
+let enqueueFailures = 0;
+/** Events this process could neither mirror nor queue. */
+export const getD1EnqueueFailures = () => enqueueFailures;
 
 // INCR, then raised to a wall-clock floor: revisions stay comparable with the
 // no-Redis ones and survive the counter key being lost.
@@ -164,35 +279,6 @@ export async function nextSourceRev(spreadsheetId: string): Promise<number> {
   return lastLocalRev;
 }
 
-/** Upstash parses JSON replies; turn them back into the exact stored string. */
-const asRaw = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
-
-/** Returns false when the item could not be stored (caller must keep its copy). */
-async function enqueueItem(
-  key: string,
-  cap: number,
-  ttlS: number,
-  serialized: string,
-  end: "head" | "tail" = "head"
-): Promise<boolean> {
-  try {
-    const q = store();
-    const length = end === "head" ? await q.lpush(key, serialized) : await q.rpush(key, serialized);
-    // Never trim after a tail push (recovered item): the trim would cut the very
-    // item just stored. The next head push brings the list back under the cap.
-    if (end === "head" && length > cap) {
-      await q.ltrim(key, 0, cap - 1);
-      await q.incrby(D1_DROPPED_KEY, length - cap);
-      console.error(`[d1-mirror] ${key} over cap ${cap} — dropped ${length - cap}`);
-    }
-    await q.expire(key, ttlS);
-    return true;
-  } catch (err) {
-    console.error(`[d1-mirror] failed to enqueue to ${key}`, err);
-    return false;
-  }
-}
-
 async function executeMirror(event: D1RetryEvent): Promise<void> {
   try {
     const res = await sendD1Op(event.op, event.payload);
@@ -207,12 +293,23 @@ async function executeMirror(event: D1RetryEvent): Promise<void> {
     console.warn(
       `[d1-mirror] op=${event.op} failed (${failedEvent.lastError}) — queuing for retry`
     );
-    await enqueueItem(
-      D1_RETRY_KEY,
-      D1_RETRY_CAP,
-      D1_RETRY_TTL_S,
-      JSON.stringify(failedEvent)
-    );
+    try {
+      await store().push(D1_RETRY_KEY, JSON.stringify(failedEvent), D1_RETRY_CAP, D1_RETRY_TTL_S);
+    } catch (queueErr) {
+      // Error name only: Upstash messages echo the command, i.e. the payload.
+      enqueueFailures++;
+      console.error(
+        `[d1-mirror] ALERT event LOST (not mirrored, not queued) #${enqueueFailures} ` +
+          JSON.stringify({
+            op: event.op,
+            table: event.tabName,
+            spreadsheetId: event.spreadsheetId,
+            recordKey: redactKey(event.tabName, event.entityKey),
+            sourceRev: event.payload.sourceRev,
+            error: queueErr instanceof Error ? queueErr.name : "unknown",
+          })
+      );
+    }
   } catch (err) {
     // Absolute fail-open safety net — never propagate any exception
     console.error(`[d1-mirror] unexpected error in executeMirror(${event.op})`, err);
@@ -231,7 +328,7 @@ export async function safeD1Mirror(
   if (!isD1Enabled()) return;
 
   // Assigned before anything is deferred, so revisions follow Sheet write order.
-  const sourceRev = await nextSourceRev(meta.spreadsheetId);
+  const sourceRev = meta.sourceRev ?? (await nextSourceRev(meta.spreadsheetId));
   const now = new Date().toISOString();
 
   // markAbsentStudents rows are independent: split so no request exceeds the
@@ -268,66 +365,66 @@ export async function safeD1Mirror(
 }
 
 /**
- * Puts claims older than `maxAgeMs` (a flush that crashed or was cut off) back at
- * the front of the retry queue. Replaying is safe: writes are revision-guarded.
+ * Takes back claims older than `maxAgeMs` (a flush that crashed or was cut off).
+ * Replaying is safe: writes are revision-guarded.
  */
 export async function requeueStaleInflight(maxAgeMs = D1_STALE_INFLIGHT_MS): Promise<number> {
   if (!isD1Enabled()) return 0;
-  let recovered = 0;
   try {
-    const q = store();
-    for (const entry of await q.lrange(D1_INFLIGHT_KEY, 0, -1)) {
-      const raw = asRaw(entry);
-      const id = eventIdOf(raw);
-      const claimedAt = Number((await q.hget(D1_LEASE_KEY, id)) ?? 0);
-      if (!claimedAt) {
-        // Claimed but the lease wasn't written yet (or never was): start its clock.
-        await q.hset(D1_LEASE_KEY, { [id]: Date.now() });
-        continue;
-      }
-      if (Date.now() - claimedAt < maxAgeMs) continue;
-      if (!(await enqueueItem(D1_RETRY_KEY, D1_RETRY_CAP, D1_RETRY_TTL_S, raw, "tail"))) continue;
-      await ack(raw);
-      recovered++;
-    }
-  } catch (err) {
-    console.error("[d1-mirror] failed to requeue stale inflight items", err);
-  }
-  return recovered;
-}
-
-function eventIdOf(raw: string): string {
-  try {
-    return String((JSON.parse(raw) as D1RetryEvent).eventId);
+    return await store().requeueStale(maxAgeMs);
   } catch {
-    return raw.slice(0, 80);
+    console.error("[d1-mirror] failed to requeue stale inflight items");
+    return 0;
   }
 }
 
-async function claimRetryItem(): Promise<string | null> {
+export interface D1Claim {
+  claimId: string;
+  raw: string;
+}
+
+export async function claimRetryItem(): Promise<D1Claim | null> {
   try {
-    const q = store();
-    const entry = await q.lmove(D1_RETRY_KEY, D1_INFLIGHT_KEY, "right", "left");
-    if (entry == null) return null;
-    const raw = asRaw(entry);
-    await q.hset(D1_LEASE_KEY, { [eventIdOf(raw)]: Date.now() });
-    await q.expire(D1_INFLIGHT_KEY, D1_RETRY_TTL_S);
-    return raw;
-  } catch (err) {
-    console.error("[d1-mirror] failed to claim from retry queue", err);
+    const claimId = crypto.randomUUID();
+    const raw = await store().claim(claimId);
+    return raw === null ? null : { claimId, raw };
+  } catch {
+    console.error("[d1-mirror] failed to claim from retry queue");
     return null;
   }
 }
 
-async function ack(raw: string): Promise<void> {
+export async function ackRetryItem(claimId: string): Promise<void> {
   try {
-    const q = store();
-    await q.lrem(D1_INFLIGHT_KEY, 1, raw);
-    await q.hdel(D1_LEASE_KEY, eventIdOf(raw));
-  } catch (err) {
+    await store().ack(claimId);
+  } catch {
     // Stays inflight and gets replayed later — harmless.
-    console.error("[d1-mirror] failed to ack inflight item", err);
+    console.error("[d1-mirror] failed to ack inflight item");
   }
+}
+
+/** False when the item was not moved (store error, or the claim was taken back). */
+async function moveClaim(
+  claimId: string,
+  key: string,
+  item: D1RetryEvent,
+  cap: number,
+  ttlS: number
+): Promise<boolean> {
+  try {
+    return await store().move(claimId, key, JSON.stringify(item), cap, ttlS);
+  } catch {
+    console.error(`[d1-mirror] failed to move inflight item to ${key}`);
+    return false;
+  }
+}
+
+/** Student ids never leave the queue: hash any record key that contains one. */
+function redactKey(tableName: string, key: string): string {
+  const hasStudentId = tableName === "students" || (tableName === "attendance" && key.includes("__"));
+  return hasStudentId && key
+    ? `stu_${createHash("sha256").update(key).digest("hex").slice(0, 12)}`
+    : key;
 }
 
 const errorCode = (error: string) => error.split(":")[0].replace(/[^A-Za-z0-9_]/g, "_").slice(0, 64);
@@ -339,7 +436,7 @@ function outboxMeta(e: D1RetryEvent, status: string): Record<string, unknown> {
     spreadsheetId: e.spreadsheetId,
     tableName: e.tabName,
     opName: e.op,
-    recordKey: e.entityKey,
+    recordKey: redactKey(e.tabName, e.entityKey),
     sourceRev: Number(e.payload?.sourceRev ?? 0),
     errorCode: errorCode(e.lastError ?? ""),
     retryCount: e.retryCount,
@@ -368,44 +465,41 @@ export async function flushD1RetryQueue(
   if (!isD1Enabled()) return { ...stats, skipped: true };
 
   const { maxItems = 10, budgetMs = 12_000 } = options;
-  const deadline = Date.now() + budgetMs;
-  // Backstop for Redis/alert calls that have no timeout of their own. Anything
-  // cut off stays inflight and is recovered by a later tick.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    drainRetryQueue(stats, maxItems, deadline),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(() => {
-        stats.timedOut = true;
-        resolve();
-      }, budgetMs);
-    }),
-  ]);
-  clearTimeout(timer);
+  if (budgetMs < MIN_CALL_BUDGET_MS) return { ...stats, skipped: true };
+  await drainRetryQueue(stats, maxItems, Date.now() + budgetMs);
   return stats;
 }
 
+// Nothing is abandoned in the background: no claim starts after the deadline and
+// every D1 request is aborted by it.
 async function drainRetryQueue(
   stats: FlushRetryResult,
   maxItems: number,
   deadline: number
 ): Promise<void> {
-  const remaining = () => deadline - Date.now();
-  const callOptions = () => ({ timeoutMs: Math.min(getD1TimeoutMs(), Math.max(1, remaining())) });
-  const toRequeue: Array<{ raw: string; item: D1RetryEvent }> = [];
+  const expiredBudget = () => Date.now() >= deadline;
+  const callOptions = () => ({
+    timeoutMs: Math.min(getD1TimeoutMs(), Math.max(MIN_FETCH_TIMEOUT_MS, deadline - Date.now())),
+  });
+  const toRequeue: Array<{ claimId: string; item: D1RetryEvent }> = [];
   const newlyDeadLettered: D1RetryEvent[] = [];
 
   stats.recovered = await requeueStaleInflight();
 
-  for (let i = 0; i < maxItems && remaining() >= MIN_CALL_BUDGET_MS; i++) {
-    const raw = await claimRetryItem();
-    if (!raw) break;
+  for (let i = 0; i < maxItems; i++) {
+    if (expiredBudget()) {
+      stats.timedOut = true;
+      break;
+    }
+    const claim = await claimRetryItem();
+    if (!claim) break;
+    const { claimId, raw } = claim;
 
     let item: D1RetryEvent;
     try {
       item = JSON.parse(raw) as D1RetryEvent;
     } catch {
-      await ack(raw); // drop corrupted entry
+      await ackRetryItem(claimId); // drop corrupted entry
       continue;
     }
 
@@ -419,8 +513,8 @@ async function drainRetryQueue(
 
     if (res.ok) {
       stats.succeeded++;
-      await ack(raw);
-      if (remaining() >= MIN_CALL_BUDGET_MS) {
+      await ackRetryItem(claimId);
+      if (!expiredBudget()) {
         await sendD1Op(
           "recordOutboxEvent",
           outboxMeta({ ...item, retryCount: item.retryCount + 1, lastError: "", updatedAt: now }, "resolved"),
@@ -439,35 +533,31 @@ async function drainRetryQueue(
     };
 
     if (!expired && updated.retryCount < D1_MAX_RETRIES) {
-      toRequeue.push({ raw, item: updated });
+      toRequeue.push({ claimId, item: updated });
       continue;
     }
 
-    const stored = await enqueueItem(
-      D1_DEADLETTER_KEY,
-      D1_DEADLETTER_CAP,
-      D1_DEADLETTER_TTL_S,
-      JSON.stringify(updated)
-    );
-    if (!stored) continue; // still inflight — retried later
-    await ack(raw);
+    if (
+      !(await moveClaim(claimId, D1_DEADLETTER_KEY, updated, D1_DEADLETTER_CAP, D1_DEADLETTER_TTL_S))
+    ) {
+      continue; // still inflight — retried later
+    }
     stats.deadLettered++;
     newlyDeadLettered.push(updated);
-    if (remaining() >= MIN_CALL_BUDGET_MS) {
+    if (!expiredBudget()) {
       await sendD1Op("recordOutboxEvent", outboxMeta(updated, "dead_letter"), callOptions());
     }
   }
 
-  // Requeue after the loop so we don't spin on them; ack only once stored.
-  for (const { raw, item } of toRequeue) {
-    if (await enqueueItem(D1_RETRY_KEY, D1_RETRY_CAP, D1_RETRY_TTL_S, JSON.stringify(item))) {
-      await ack(raw);
+  // Requeue after the loop so we don't spin on the same items.
+  for (const { claimId, item } of toRequeue) {
+    if (await moveClaim(claimId, D1_RETRY_KEY, item, D1_RETRY_CAP, D1_RETRY_TTL_S)) {
       stats.requeued++;
     }
   }
 
   try {
-    stats.dropped = Number((await store().get(D1_DROPPED_KEY)) ?? 0);
+    stats.dropped = await store().dropped();
   } catch {
     // reporting only
   }
@@ -485,7 +575,7 @@ async function alertDeveloperDeadLetters(items: D1RetryEvent[]): Promise<void> {
   try {
     const lines = items.map(
       (it) =>
-        `• [${it.tabName}] ${it.op} (sheet=${it.spreadsheetId}, key=${it.entityKey}, rev=${it.payload?.sourceRev ?? 0}, retries=${it.retryCount}): ${errorCode(it.lastError)}`
+        `• [${it.tabName}] ${it.op} (sheet=${it.spreadsheetId}, key=${redactKey(it.tabName, it.entityKey)}, rev=${it.payload?.sourceRev ?? 0}, retries=${it.retryCount}): ${errorCode(it.lastError)}`
     );
     const html = `<p>พบงานสำรองข้อมูล Cloudflare D1 ล้มเหลวครบ ${D1_MAX_RETRIES} ครั้งหรือค้างเกิน 7 วัน และย้ายเข้า dead-letter queue (${items.length} รายการ):</p><pre style="white-space: pre-wrap; font-size: 13px;">${escapeHtml(lines.join("\n"))}</pre><p>ข้อมูลหลักใน Google Sheet ยังปลอดภัย สามารถรัน <code>scripts/d1-backfill.mjs</code> เพื่อซิงก์ย้อนหลังได้</p>`;
     await sendEmail(

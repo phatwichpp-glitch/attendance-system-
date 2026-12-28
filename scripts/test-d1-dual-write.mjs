@@ -104,13 +104,65 @@ const fakeRedisClient = {
     fakeRedisState.kv.set(key, next);
     return next;
   },
-  // Emulates the revision script: INCR, raised to the floor in ARGV[1].
-  async eval(script, [key], [floor]) {
+  // JS twins of the Lua scripts, picked by their "-- d1:<name>" header. The real
+  // Lua is exercised separately; this models the same atomic transitions.
+  async eval(script, keys, argv) {
     fakeRedisState.calls.eval++;
-    assert.match(script, /redis\.call\('INCR'/);
-    const next = Math.max(Number(fakeRedisState.kv.get(key) ?? 0) + 1, Number(floor));
-    fakeRedisState.kv.set(key, next);
-    return next;
+    const name = /^-- d1:(\w+)/.exec(script)?.[1];
+    if (!name) {
+      assert.match(script, /redis\.call\('INCR'/);
+      const next = Math.max(Number(fakeRedisState.kv.get(keys[0]) ?? 0) + 1, Number(argv[0]));
+      fakeRedisState.kv.set(keys[0], next);
+      return next;
+    }
+    const hash = (key) => {
+      if (!fakeRedisState.hashes.has(key)) fakeRedisState.hashes.set(key, new Map());
+      return fakeRedisState.hashes.get(key);
+    };
+    const pushCapped = (key, value, cap, droppedKey) => {
+      if (fakeRedisState.failPush === key) throw new Error("injected redis failure " + value);
+      listOf(key).unshift(value);
+      const over = listOf(key).length - Number(cap);
+      if (over > 0) {
+        listOf(key).splice(Number(cap));
+        fakeRedisState.kv.set(droppedKey, Number(fakeRedisState.kv.get(droppedKey) ?? 0) + over);
+      }
+      return over;
+    };
+    switch (name) {
+      case "push":
+        fakeRedisState.ttls.set(keys[0], Number(argv[2]));
+        return pushCapped(keys[0], argv[0], argv[1], keys[1]);
+      case "claim": {
+        const raw = listOf(keys[0]).pop();
+        if (raw === undefined) return null;
+        hash(keys[1]).set(argv[0], raw);
+        hash(keys[2]).set(argv[0], Number(argv[1]));
+        return parsed(raw);
+      }
+      case "ack":
+        hash(keys[1]).delete(argv[0]);
+        return hash(keys[0]).delete(argv[0]) ? 1 : 0;
+      case "move": {
+        if (!hash(keys[0]).has(argv[0])) return 0;
+        pushCapped(keys[2], argv[1], argv[2], keys[3]);
+        hash(keys[0]).delete(argv[0]);
+        hash(keys[1]).delete(argv[0]);
+        return 1;
+      }
+      case "requeue": {
+        let n = 0;
+        for (const [id, raw] of [...hash(keys[0])]) {
+          if (Number(argv[0]) - (hash(keys[1]).get(id) ?? 0) < Number(argv[1])) continue;
+          listOf(keys[2]).push(raw);
+          hash(keys[0]).delete(id);
+          hash(keys[1]).delete(id);
+          n++;
+        }
+        return n;
+      }
+    }
+    throw new Error(`unknown script ${name}`);
   },
   async get(key) {
     fakeRedisState.calls.get++;
@@ -1018,8 +1070,13 @@ const queued = (i, extra = {}) =>
     updatedAt: new Date().toISOString(), enqueuedAt: Date.now(), ...extra,
   });
 const list = (key) => fakeRedisState.lists.get(key) ?? [];
+const inflight = () => [...(fakeRedisState.hashes.get(d1MirrorMod.D1_INFLIGHT_KEY)?.values() ?? [])];
+/** Puts an item inflight as if claimed `ageMs` ago. */
+function claimed(raw, ageMs, claimId = "claim-x") {
+  fakeRedisState.hashes.set(d1MirrorMod.D1_INFLIGHT_KEY, new Map([[claimId, raw]]));
+  fakeRedisState.hashes.set(d1MirrorMod.D1_LEASE_KEY, new Map([[claimId, Date.now() - ageMs]]));
+}
 const RETRY = d1MirrorMod.D1_RETRY_KEY;
-const INFLIGHT = d1MirrorMod.D1_INFLIGHT_KEY;
 const DEAD = d1MirrorMod.D1_DEADLETTER_KEY;
 
 await test("B2: item stays in inflight while being sent and is removed only after D1 accepts it", async () => {
@@ -1027,30 +1084,28 @@ await test("B2: item stays in inflight while being sent and is removed only afte
   fakeRedisState.lists.set(RETRY, [queued(1)]);
   let seenInflight = 0;
   chaosState.onRequest = (name) => {
-    if (name === "addAttendance") seenInflight = list(INFLIGHT).length;
+    if (name === "addAttendance") seenInflight = inflight().length;
   };
   const res = await d1MirrorMod.flushD1RetryQueue();
   assert.equal(seenInflight, 1);
   assert.equal(res.succeeded, 1);
-  assert.equal(list(INFLIGHT).length + list(RETRY).length, 0);
+  assert.equal(inflight().length + list(RETRY).length, 0);
 });
 
 await test("B2: a claim left by a crashed process is requeued after 2 minutes (not before)", async () => {
   fresh();
-  fakeRedisState.lists.set(INFLIGHT, [queued(2)]);
-  fakeRedisState.hashes.set(`${d1MirrorMod.D1_LEASE_KEY}:ev-2`, Date.now() - 30_000);
+  claimed(queued(2), 30_000);
   assert.equal(await d1MirrorMod.requeueStaleInflight(), 0);
-  fakeRedisState.hashes.set(`${d1MirrorMod.D1_LEASE_KEY}:ev-2`, Date.now() - 121_000);
+  claimed(queued(2), 121_000);
   assert.equal(await d1MirrorMod.requeueStaleInflight(), 1);
   assert.equal(list(RETRY).length, 1);
-  assert.equal(list(INFLIGHT).length, 0);
+  assert.equal(inflight().length, 0);
 });
 
 await test("B2: recovering a claim into a full retry queue does not drop it", async () => {
   fresh();
   fakeRedisState.lists.set(RETRY, Array.from({ length: d1MirrorMod.D1_RETRY_CAP }, (_, i) => queued(i)));
-  fakeRedisState.lists.set(INFLIGHT, [queued("crashed", { eventId: "ev-crashed" })]);
-  fakeRedisState.hashes.set(`${d1MirrorMod.D1_LEASE_KEY}:ev-crashed`, Date.now() - 121_000);
+  claimed(queued("crashed", { eventId: "ev-crashed" }), 121_000);
   assert.equal(await d1MirrorMod.requeueStaleInflight(), 1);
   assert.equal(JSON.parse(list(RETRY).at(-1)).eventId, "ev-crashed");
 });
@@ -1062,7 +1117,7 @@ await test("B2: a failed dead-letter write keeps the item inflight (no data loss
   fakeRedisState.failPush = DEAD;
   const res = await d1MirrorMod.flushD1RetryQueue();
   assert.equal(res.deadLettered, 0);
-  assert.equal(list(INFLIGHT).length, 1);
+  assert.equal(inflight().length, 1);
 });
 
 await test("B2: flush obeys budgetMs against a hanging D1 and loses nothing", async () => {
@@ -1073,7 +1128,7 @@ await test("B2: flush obeys budgetMs against a hanging D1 and loses nothing", as
   await d1MirrorMod.flushD1RetryQueue({ maxItems: 10, budgetMs: 1500 });
   assert.ok(Date.now() - t0 < 2200, `took ${Date.now() - t0}ms`);
   await new Promise((r) => setTimeout(r, 200));
-  assert.equal(list(RETRY).length + list(INFLIGHT).length, 10);
+  assert.equal(list(RETRY).length + inflight().length, 10);
 });
 
 await test("B2: cron route skips the replay when the tick left less than the 20s reserve", async () => {
@@ -1352,7 +1407,7 @@ await test("M5: period_end/part_number 0 keeps Sheet and D1 identical", async ()
   });
   await assertFullParity("create");
   await sheetsMod.updateSessionById(TOKEN, SHEET_ID, "s0", { period_end: 0, part_number: 0 });
-  assert.deepEqual(q("SELECT period_end, part_number FROM sessions")[0], { period_end: null, part_number: null });
+  assert.deepEqual(q("SELECT period_end, part_number FROM sessions")[0], { period_end: 0, part_number: 0 });
   await assertFullParity("update to 0");
 });
 
@@ -1432,6 +1487,165 @@ await test("m1: queue cap increments the dropped counter; events older than 7 da
   assert.equal(res.deadLettered, 1);
   assert.ok(!chaosState.ops.includes("addAttendance"));
   assert.equal(JSON.parse(list(DEAD)[0]).lastError, "expired");
+});
+
+// ── Round 2 ──
+await test("R2-B1: disjoint updates of one row delivered out of order keep both fields", async () => {
+  fresh();
+  await sheetsMod.addAttendance(TOKEN, SHEET_ID, att("d1"));
+  await sheetsMod.createSession(TOKEN, SHEET_ID, {
+    session_id: "s1", course_id: "C1", section: "1", period: "1", date: "2026-12-01", otp: "1",
+    lat: 0, lng: 0, radius_m: 1, late_after_min: 1, otp_expire_min: 1, opened_at: "x", closed_at: "",
+  });
+  chaosState.forceStatus = 500; // hold every update in the queue
+  await sheetsMod.editAttendanceRecord(TOKEN, SHEET_ID, "d1", "late", "note-A");
+  await sheetsMod.updateAttendanceFields(TOKEN, SHEET_ID, "d1", { flagged: true, flagged_at: "t" });
+  await sheetsMod.updateSessionById(TOKEN, SHEET_ID, "s1", { week_label: "W9" });
+  await sheetsMod.closeSessionInSheet(TOKEN, SHEET_ID, "s1", "2026-12-01T02:00:00.000Z");
+  chaosState.forceStatus = 0;
+  // Deliver newest first.
+  for (const raw of list(RETRY).slice()) {
+    const e = JSON.parse(raw);
+    assert.equal((await d1ClientMod.sendD1Op(e.op, e.payload)).ok, true);
+  }
+  const row = attRow("d1");
+  assert.deepEqual([row.status, row.edit_note, row.flagged], ["late", "note-A", 1]);
+  const sess = q("SELECT week_label, closed_at FROM sessions")[0];
+  assert.deepEqual(sess, { week_label: "W9", closed_at: "2026-12-01T02:00:00.000Z" });
+  await assertFullParity("out-of-order updates");
+});
+
+await test("R2-B1: override and bulk GPS-off mirror full rows too", async () => {
+  fresh();
+  await sheetsMod.createSession(TOKEN, SHEET_ID, {
+    session_id: "s1", course_id: "C1", section: "1", period: "1", date: "2026-12-01", otp: "1",
+    lat: 0, lng: 0, radius_m: 1, late_after_min: 1, otp_expire_min: 1, opened_at: "x", closed_at: "",
+  });
+  await sheetsMod.addAttendance(TOKEN, SHEET_ID, att("g1", { status: "gps_fail" }));
+  await sheetsMod.addAttendance(TOKEN, SHEET_ID, att("g2", { status: "gps_fail" }));
+  chaosState.reset();
+  await sheetsMod.overrideAttendanceRecord(TOKEN, SHEET_ID, "g1", "2026-12-01T01:10:00.000Z");
+  await sheetsMod.bulkDisableGpsForSessions(TOKEN, SHEET_ID, ["s1"]);
+  assert.ok(chaosState.ops.every((o) => o === "backfillChunk"), chaosState.ops.join());
+  await assertFullParity("override + bulk");
+});
+
+await test("R2-B2: a claim that was taken back can neither ack nor move the new claim", async () => {
+  fresh();
+  fakeRedisState.lists.set(RETRY, [queued(1)]);
+  const first = await d1MirrorMod.claimRetryItem();
+  assert.equal(await d1MirrorMod.requeueStaleInflight(0), 1);
+  const second = await d1MirrorMod.claimRetryItem();
+  assert.notEqual(second.claimId, first.claimId);
+  await d1MirrorMod.ackRetryItem(first.claimId);
+  assert.equal(inflight().length, 1, "stale ack must not remove the new claim");
+  await d1MirrorMod.ackRetryItem(second.claimId);
+  assert.equal(inflight().length, 0);
+
+  // A flush whose claim is taken back mid-request must not requeue a duplicate.
+  fresh();
+  fakeRedisState.lists.set(RETRY, [queued(1)]);
+  chaosState.forceStatus = 500;
+  chaosState.onRequest = () => {
+    const claims = fakeRedisState.hashes.get(d1MirrorMod.D1_INFLIGHT_KEY);
+    for (const [id, raw] of claims) {
+      claims.delete(id);
+      list(RETRY).push(raw);
+    }
+  };
+  const res = await d1MirrorMod.flushD1RetryQueue();
+  assert.equal(res.requeued, 0);
+  assert.equal(list(RETRY).length, 1);
+});
+
+await test("R2-B2: no claim starts after the deadline; a tiny budget touches nothing", async () => {
+  fresh();
+  fakeRedisState.lists.set(RETRY, [queued(0), queued(1), queued(2)]);
+  assert.equal((await d1MirrorMod.flushD1RetryQueue({ budgetMs: 499 })).skipped, true);
+  assert.equal(fakeRedisState.calls.eval, 0);
+  chaosState.delayMs = 700;
+  const res = await d1MirrorMod.flushD1RetryQueue({ budgetMs: 600 });
+  assert.equal(res.timedOut, true);
+  assert.equal(res.processed, 1);
+  assert.equal(list(RETRY).length, 3);
+  assert.equal(inflight().length, 0);
+});
+
+await test("R2-B2: a failed initial enqueue is reported with metadata only", async () => {
+  fresh();
+  chaosState.forceStatus = 500;
+  fakeRedisState.failPush = RETRY;
+  const before = d1MirrorMod.getD1EnqueueFailures();
+  const lines = [];
+  const orig = console.error;
+  console.error = (...a) => lines.push(a.join(" "));
+  try {
+    await d1MirrorMod.safeD1Mirror(
+      "addStudent",
+      { spreadsheetId: SHEET_ID, student: { ...stu("660000009", "ลับเฉพาะ"), course_id: "C1", section: "1" } },
+      { spreadsheetId: SHEET_ID, tabName: "students", entityKey: "660000009__C1__1" }
+    );
+  } finally {
+    console.error = orig;
+  }
+  assert.equal(d1MirrorMod.getD1EnqueueFailures(), before + 1);
+  const text = lines.join("\n");
+  assert.match(text, /event LOST/);
+  assert.match(text, /stu_[0-9a-f]{12}/);
+  assert.ok(!text.includes("660000009") && !text.includes("ลับเฉพาะ"), text);
+});
+
+await test("R2-B3: an error without a real 400 status is never treated as a missing tab", async () => {
+  for (const extra of [{}, { code: "400" }, { code: 500 }]) {
+    fresh();
+    const error = Object.assign(new Error("Unable to parse range: audit_log"), extra);
+    fakeSheets.failNext = { op: "get", tab: "audit_log", error };
+    await assert.rejects(d1BackfillMod.verifySpreadsheetAgainstD1(TOKEN, SHEET_ID), /audit_log/);
+  }
+  for (const extra of [{ status: 400 }, { code: 400 }, { response: { status: 400 } }]) {
+    fresh();
+    const error = Object.assign(new Error("Unable to parse range: audit_log"), extra);
+    fakeSheets.failNext = { op: "get", tab: "audit_log", error };
+    assert.equal((await d1BackfillMod.verifySpreadsheetAgainstD1(TOKEN, SHEET_ID)).allMatched, true);
+  }
+});
+
+await test("R2-m1: student ids are hashed in the outbox and alert email", async () => {
+  for (const [tabName, entityKey] of [["students", "660000009__C1__1"], ["attendance", "660000009__C1"]]) {
+    fresh();
+    process.env.DEV_ALERT_EMAIL = "dev@x.th";
+    process.env.DEV_ALERT_RESEND_API_KEY = "k";
+    fakeRedisState.lists.set(RETRY, [queued(1, { retryCount: 4, tabName, entityKey })]);
+    chaosState.forceStatus = 500;
+    chaosState.onRequest = (name) => (chaosState.forceStatus = name === "recordOutboxEvent" ? 0 : 500);
+    // The server reads forceStatus after onRequest, so only the replay fails.
+    await d1MirrorMod.flushD1RetryQueue();
+    delete process.env.DEV_ALERT_EMAIL;
+    delete process.env.DEV_ALERT_RESEND_API_KEY;
+    const outbox = q("SELECT record_key FROM sync_outbox");
+    assert.match(outbox[0].record_key, /^stu_[0-9a-f]{12}$/);
+    assert.ok(!JSON.stringify(globalThis.__d1TestEmails).includes("660000009"));
+    assert.equal(globalThis.__d1TestEmails.length, 1);
+  }
+});
+
+await test("R2-m1: blank spreadsheetId on admin summary is 400; absent is the global summary", async () => {
+  fresh();
+  for (const spreadsheetId of ["", "   ", null, 5]) {
+    const res = await post("/v1/admin/summary", { spreadsheetId }, { secret: ADMIN_SECRET });
+    assert.equal(res.status, 400, JSON.stringify(spreadsheetId));
+    assert.equal((await res.json()).error, "invalid_spreadsheet_id");
+  }
+  assert.equal((await post("/v1/admin/summary", {}, { secret: ADMIN_SECRET })).status, 200);
+});
+
+await test("R2-B1: an insert's revision is reserved before its Sheet append", async () => {
+  fresh();
+  chaosState.forceStatus = 500;
+  await sheetsMod.addAttendance(TOKEN, SHEET_ID, att("p1"));
+  await sheetsMod.editAttendanceRecord(TOKEN, SHEET_ID, "p1", "late", "n");
+  const [edit, insert] = list(RETRY).map((r) => JSON.parse(r).payload.sourceRev);
+  assert.ok(insert < edit);
 });
 
 server.close();

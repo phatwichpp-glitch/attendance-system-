@@ -11,7 +11,8 @@ import {
 import { generateOTP } from "@/lib/otp";
 import { getRedis } from "@/lib/redis";
 import { gpsModeFromCell, gpsModeToCell, parseGpsMode, resolveGpsMode } from "@/lib/checkin-rules";
-import { safeD1Mirror } from "@/lib/d1-mirror";
+import { nextSourceRev, safeD1Mirror } from "@/lib/d1-mirror";
+import { sheetRowToObject } from "@/lib/d1-canonical";
 import { isD1Enabled } from "@/lib/d1-client";
 
 // Column headers for semester_config — shared by initializeSpreadsheet and the
@@ -697,6 +698,8 @@ export async function createSession(
 ): Promise<void> {
   const sheets = getSheetsClient(accessToken);
   const gpsCell = gpsModeToCell(resolveGpsMode(session));
+  // Reserved before the append, so a later edit of the new row always outranks it.
+  const sourceRev = isD1Enabled() ? await nextSourceRev(spreadsheetId) : undefined;
   await sheets.spreadsheets.values.append({
     spreadsheetId,
     range: "sessions!A:Z",
@@ -740,7 +743,7 @@ export async function createSession(
         otp_enabled: session.otp_enabled !== false,
       },
     },
-    { spreadsheetId, tabName: "sessions", entityKey: session.session_id }
+    { spreadsheetId, tabName: "sessions", entityKey: session.session_id, sourceRev }
   );
 }
 
@@ -771,6 +774,48 @@ export async function getSessionById(
   return found;
 }
 
+// Updates to sessions/attendance are mirrored as the whole row as it is NOW, not
+// as a patch, so two edits of different columns can't lose each other when they
+// arrive out of order. The revision is reserved BEFORE the re-read: whichever
+// update holds the highest one has read every earlier write.
+async function mirrorRows(
+  accessToken: string,
+  spreadsheetId: string,
+  tab: "sessions" | "attendance",
+  ids: string[],
+  /** Locally patched rows, used only if the re-read fails. */
+  fallback: string[][]
+): Promise<void> {
+  if (!isD1Enabled() || ids.length === 0) return;
+  const sourceRev = await nextSourceRev(spreadsheetId);
+  const wanted = new Set(ids);
+  let rows = fallback;
+  try {
+    const sheets = getSheetsClient(accessToken);
+    const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: `${tab}!A2:Z` });
+    // A row deleted meanwhile is simply absent here; its delete is mirrored.
+    rows = ((res.data.values ?? []) as string[][]).filter((r) => wanted.has(r[0]));
+  } catch (e) {
+    console.error(`[d1] re-read of ${tab} failed — mirroring the local copy`, e);
+  }
+  const objects = rows.map((r) => sheetRowToObject(tab, r.map(String))).filter((o) => o !== null);
+  for (let i = 0; i < objects.length; i += 200) {
+    await safeD1Mirror(
+      "backfillChunk",
+      { spreadsheetId, tab, rows: objects.slice(i, i + 200) },
+      { spreadsheetId, tabName: tab, entityKey: ids.length === 1 ? ids[0] : "", sourceRev }
+    );
+  }
+}
+
+/** A row read from the Sheet (trailing blanks omitted) with some cells replaced. */
+function patchRow(row: string[], cells: Record<number, string>): string[] {
+  const out = [...row];
+  while (out.length < 26) out.push("");
+  for (const [i, v] of Object.entries(cells)) out[Number(i)] = v;
+  return out;
+}
+
 export async function closeSessionInSheet(
   accessToken: string,
   spreadsheetId: string,
@@ -779,7 +824,7 @@ export async function closeSessionInSheet(
 ): Promise<void> {
   const sheets = getSheetsClient(accessToken);
   const res = await sheets.spreadsheets.values.get({
-    spreadsheetId, range: "sessions!A2:U",
+    spreadsheetId, range: "sessions!A2:Z",
   });
   const rows = res.data.values ?? [];
   const idx = rows.findIndex((r) => r[0] === sessionId);
@@ -792,11 +837,9 @@ export async function closeSessionInSheet(
     requestBody: { values: [[closedAt]] },
   });
 
-  await safeD1Mirror(
-    "closeSessionInSheet",
-    { spreadsheetId, sessionId, closedAt },
-    { spreadsheetId, tabName: "sessions", entityKey: sessionId }
-  );
+  await mirrorRows(accessToken, spreadsheetId, "sessions", [sessionId], [
+    patchRow(rows[idx] as string[], { 12: closedAt }),
+  ]);
 }
 
 function rowToSession(r: string[]): Session {
@@ -880,6 +923,8 @@ export async function addAttendance(
   record: AttendanceRecord
 ): Promise<void> {
   const sheets = getSheetsClient(accessToken);
+  // Reserved before the append, so a later edit of the new row always outranks it.
+  const sourceRev = isD1Enabled() ? await nextSourceRev(spreadsheetId) : undefined;
   await sheets.spreadsheets.values.append({
     spreadsheetId,
     range: "attendance!A:Z",
@@ -914,7 +959,7 @@ export async function addAttendance(
   await safeD1Mirror(
     "addAttendance",
     { spreadsheetId, record },
-    { spreadsheetId, tabName: "attendance", entityKey: record.attendance_id }
+    { spreadsheetId, tabName: "attendance", entityKey: record.attendance_id, sourceRev }
   );
 }
 
@@ -949,11 +994,11 @@ export async function overrideAttendanceRecord(
     },
   });
 
-  await safeD1Mirror(
-    "overrideAttendanceRecord",
-    { spreadsheetId, attendanceId, overriddenAt, currentStatus },
-    { spreadsheetId, tabName: "attendance", entityKey: attendanceId }
-  );
+  await mirrorRows(accessToken, spreadsheetId, "attendance", [attendanceId], [
+    patchRow(rows[idx] as string[], {
+      6: "present", 10: "TRUE", 11: overriddenAt, 13: overriddenAt, 14: currentStatus, 15: "present",
+    }),
+  ]);
 }
 
 export async function editAttendanceRecord(
@@ -989,11 +1034,11 @@ export async function editAttendanceRecord(
     },
   });
 
-  await safeD1Mirror(
-    "editAttendanceRecord",
-    { spreadsheetId, attendanceId, newStatus, oldStatus, editedAt, editNote },
-    { spreadsheetId, tabName: "attendance", entityKey: attendanceId }
-  );
+  await mirrorRows(accessToken, spreadsheetId, "attendance", [attendanceId], [
+    patchRow(rows[idx] as string[], {
+      6: newStatus, 10: "FALSE", 13: editedAt, 14: oldStatus, 15: newStatus, 16: editNote,
+    }),
+  ]);
 
   return { editedFrom: oldStatus, editedAt };
 }
@@ -1045,6 +1090,8 @@ export async function markAbsentStudents(
 
   const sheets = getSheetsClient(accessToken);
   // Batch all absent rows into a single append call
+  // Reserved before the append, so a later edit of the new row always outranks it.
+  const sourceRev = isD1Enabled() ? await nextSourceRev(spreadsheetId) : undefined;
   await sheets.spreadsheets.values.append({
     spreadsheetId,
     range: "attendance!A:Z",
@@ -1084,7 +1131,7 @@ export async function markAbsentStudents(
   await safeD1Mirror(
     "markAbsentStudents",
     { spreadsheetId, records: absentRecords },
-    { spreadsheetId, tabName: "attendance", entityKey: sessionId }
+    { spreadsheetId, tabName: "attendance", entityKey: sessionId, sourceRev }
   );
 }
 
@@ -1162,11 +1209,11 @@ export async function updateAttendanceFields(
       spreadsheetId,
       requestBody: { valueInputOption: "RAW", data: updates },
     });
-    await safeD1Mirror(
-      "updateAttendanceFields",
-      { spreadsheetId, attendanceId, fields },
-      { spreadsheetId, tabName: "attendance", entityKey: attendanceId }
+    // Cell addresses in `updates` are "attendance!<column><row>".
+    const cells = Object.fromEntries(
+      updates.map((u) => [u.range.split("!")[1].charCodeAt(0) - 65, u.values[0][0]])
     );
+    await mirrorRows(accessToken, spreadsheetId, "attendance", [attendanceId], [patchRow(row, cells)]);
   }
 
   return {
@@ -1685,10 +1732,10 @@ export async function updateSessionById(
   if (updates.week_number !== undefined) row[13] = String(updates.week_number);
   if (updates.week_label !== undefined) row[14] = updates.week_label;
   if (updates.period_count !== undefined) row[16] = String(updates.period_count);
-  if (updates.period_end !== undefined) row[17] = updates.period_end ? String(updates.period_end) : "";
+  if (updates.period_end !== undefined) row[17] = String(updates.period_end ?? "");
   if (updates.check_in_mode !== undefined) row[18] = updates.check_in_mode ?? "";
   if (updates.linked_session_id !== undefined) row[19] = updates.linked_session_id ?? "";
-  if (updates.part_number !== undefined) row[20] = updates.part_number ? String(updates.part_number) : "";
+  if (updates.part_number !== undefined) row[20] = String(updates.part_number ?? "");
   if (updates.late_enabled !== undefined) row[21] = updates.late_enabled ? "TRUE" : "FALSE";
   if (updates.start_time !== undefined) row[22] = updates.start_time ?? "";
   if (updates.end_time !== undefined) row[23] = updates.end_time ?? "";
@@ -1703,18 +1750,7 @@ export async function updateSessionById(
     requestBody: { values: [row] },
   });
 
-  const d1Updates: Record<string, unknown> = { ...updates };
-  // Send what the Sheet cell actually holds (0 is written as "").
-  if (updates.period_end !== undefined) d1Updates.period_end = row[17];
-  if (updates.part_number !== undefined) d1Updates.part_number = row[20];
-  if (updates.gps_mode !== undefined || updates.gps_enabled !== undefined) {
-    d1Updates.gps_enabled_cell = row[24];
-  }
-  await safeD1Mirror(
-    "updateSessionById",
-    { spreadsheetId, sessionId, updates: d1Updates },
-    { spreadsheetId, tabName: "sessions", entityKey: sessionId }
-  );
+  await mirrorRows(accessToken, spreadsheetId, "sessions", [sessionId], [row]);
   return true;
 }
 
@@ -1766,6 +1802,7 @@ export async function bulkDisableGpsForSessions(
   const sessRes = await sheets.spreadsheets.values.get({ spreadsheetId, range: "sessions!A2:Y" });
   const sessRows = (sessRes.data.values ?? []) as string[][];
   let sessionsUpdated = 0;
+  const clearedIds: string[] = [];
   for (const row of sessRows) {
     if (idSet.has(row[0])) {
       while (row.length < 25) row.push("");
@@ -1795,6 +1832,7 @@ export async function bulkDisableGpsForSessions(
       row[20] = "approve";                           // action_taken
       row[21] = now;                                 // action_taken_at
       perSession[row[1]] = (perSession[row[1]] ?? 0) + 1;
+      clearedIds.push(row[0]);
     }
   }
   const recordsCleared = Object.values(perSession).reduce((a, b) => a + b, 0);
@@ -1805,18 +1843,14 @@ export async function bulkDisableGpsForSessions(
     });
   }
 
-  if (sessionsUpdated > 0 || recordsCleared > 0) {
-    await safeD1Mirror(
-      "bulkDisableGpsForSessions",
-      {
-        spreadsheetId,
-        sessionIds,
-        now,
-        editNote: "ปิด GPS check — สอนออนไลน์",
-      },
-      { spreadsheetId, tabName: "sessions", entityKey: sessionIds.join(",") }
-    );
+  if (sessionsUpdated > 0) {
+    const touched = sessRows.filter((r) => idSet.has(r[0]));
+    await mirrorRows(accessToken, spreadsheetId, "sessions", touched.map((r) => r[0]), touched);
   }
+  const cleared = new Set(clearedIds);
+  await mirrorRows(
+    accessToken, spreadsheetId, "attendance", clearedIds, attRows.filter((r) => cleared.has(r[0]))
+  );
 
   return { sessionsUpdated, recordsCleared, perSession };
 }

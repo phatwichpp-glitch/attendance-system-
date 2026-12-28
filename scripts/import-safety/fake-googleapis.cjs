@@ -26,7 +26,13 @@ function parseRange(range) {
 }
 
 function grid(tab) {
-  if (!state.tabs.has(tab)) throw new Error(`fake sheets: Unable to parse range: ${tab} (no such tab)`);
+  if (!state.tabs.has(tab)) {
+    // Shaped like the real Sheets API error: HTTP 400.
+    throw Object.assign(new Error(`fake sheets: Unable to parse range: ${tab} (no such tab)`), {
+      code: 400,
+      response: { status: 400 },
+    });
+  }
   return state.tabs.get(tab);
 }
 

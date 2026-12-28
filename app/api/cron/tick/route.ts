@@ -14,7 +14,8 @@ import { flushD1RetryQueue } from "@/lib/d1-mirror";
 
 export const maxDuration = 60; // seconds — a tick does several Sheets round-trips per admin
 const D1_FLUSH_BUDGET_MS = 12_000;
-const D1_RESERVE_MS = 20_000;
+// The replay must be over this long after the request started.
+const D1_LATEST_END_MS = 45_000;
 
 function secretsMatch(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -23,6 +24,7 @@ function secretsMatch(a: string, b: string): boolean {
 }
 
 export async function GET(req: NextRequest) {
+  const tickStartedAt = Date.now(); // before the scheduler: it spends the same budget
   const secret = process.env.CRON_SECRET;
   if (!secret) {
     return NextResponse.json(
@@ -39,19 +41,19 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const startedAt = Date.now();
   try {
     const result = await runSchedulerTick();
     // Best-effort drain of any failed D1 dual-write events queued in Redis.
     // Never fails the cron tick even if D1 or Redis is unavailable.
     let d1Retry: Awaited<ReturnType<typeof flushD1RetryQueue>> | undefined;
     try {
-      // The replay always leaves at least D1_RESERVE_MS of maxDuration unused.
-      const budgetMs = Math.min(
-        D1_FLUSH_BUDGET_MS,
-        startedAt + maxDuration * 1000 - D1_RESERVE_MS - Date.now()
-      );
-      if (budgetMs >= 1000) d1Retry = await flushD1RetryQueue({ maxItems: 10, budgetMs });
+      const remainingBudgetMs = Math.max(0, D1_LATEST_END_MS - (Date.now() - tickStartedAt));
+      if (remainingBudgetMs >= 500) {
+        d1Retry = await flushD1RetryQueue({
+          maxItems: 10,
+          budgetMs: Math.min(D1_FLUSH_BUDGET_MS, remainingBudgetMs),
+        });
+      }
     } catch (d1Err) {
       console.error("[cron] d1 retry flush failed", d1Err);
     }
