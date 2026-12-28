@@ -134,6 +134,10 @@ const fakeRedisClient = {
         fakeRedisState.ttls.set(keys[0], Number(argv[2]));
         return pushCapped(keys[0], argv[0], argv[1], keys[1]);
       case "claim": {
+        for (const [key, other] of [[keys[0], "hashes"], [keys[1], "lists"], [keys[2], "lists"]]) {
+          if (fakeRedisState[other].has(key)) throw new Error("d1 queue key has wrong type");
+        }
+        if (hash(keys[1]).has(argv[0])) return parsed(hash(keys[1]).get(argv[0]));
         const raw = listOf(keys[0]).pop();
         if (raw === undefined) return null;
         hash(keys[1]).set(argv[0], raw);
@@ -1646,6 +1650,117 @@ await test("R2-B1: an insert's revision is reserved before its Sheet append", as
   await sheetsMod.editAttendanceRecord(TOKEN, SHEET_ID, "p1", "late", "n");
   const [edit, insert] = list(RETRY).map((r) => JSON.parse(r).payload.sourceRev);
   assert.ok(insert < edit);
+});
+
+// ── Round 3 ──
+const SESSION = {
+  session_id: "s3", course_id: "C1", section: "1", period: "1", date: "2026-12-01", otp: "1",
+  lat: 0, lng: 0, radius_m: 1, late_after_min: 1, otp_expire_min: 1, opened_at: "x", closed_at: "",
+};
+
+await test("R3-B1: a failed re-read emits nothing; bulk GPS-off keeps otp_enabled (column Z)", async () => {
+  fresh();
+  await sheetsMod.addAttendance(TOKEN, SHEET_ID, att("r3"));
+  chaosState.reset();
+  // The update's own read succeeds; the mirror's re-read fails.
+  const orig = console.error;
+  const lines = [];
+  console.error = (...a) => lines.push(a.join(" "));
+  try {
+    fakeSheets.failNext = { op: "get", tab: "attendance", skip: 1 };
+    await sheetsMod.editAttendanceRecord(TOKEN, SHEET_ID, "r3", "late", "n");
+  } finally {
+    console.error = orig;
+    fakeSheets.failNext = null;
+  }
+  assert.equal(fakeSheets.tabs.get("attendance")[1][6], "late");
+  assert.equal(chaosState.ops.length + list(RETRY).length, 0);
+  assert.equal(attRow("r3").status, "present");
+  assert.match(lines.join(), /re-read of attendance failed — not mirrored/);
+
+  fresh();
+  await sheetsMod.createSession(TOKEN, SHEET_ID, { ...SESSION, otp_enabled: false });
+  await sheetsMod.bulkDisableGpsForSessions(TOKEN, SHEET_ID, ["s3"]);
+  assert.equal(fakeSheets.tabs.get("sessions")[1][25], "FALSE");
+  await assertFullParity("bulk keeps column Z");
+});
+
+await test("R3-B2: inflight:v2, duplicate claimId and wrong-type guards, no op under 300ms", async () => {
+  assert.equal(d1MirrorMod.D1_INFLIGHT_KEY, "attendance:d1:inflight:v2");
+
+  fresh();
+  fakeRedisState.lists.set(RETRY, [queued(1), queued(2)]);
+  const uuid = crypto.randomUUID;
+  crypto.randomUUID = () => "00000000-0000-4000-8000-000000000000";
+  try {
+    const a = await d1MirrorMod.claimRetryItem();
+    const b = await d1MirrorMod.claimRetryItem();
+    assert.equal(a.raw, b.raw);
+  } finally {
+    crypto.randomUUID = uuid;
+  }
+  assert.equal(list(RETRY).length, 1);
+  assert.equal(inflight().length, 1);
+
+  fresh();
+  fakeRedisState.lists.set(RETRY, [queued(1)]);
+  fakeRedisState.lists.set(d1MirrorMod.D1_INFLIGHT_KEY, ["legacy"]);
+  assert.equal(await d1MirrorMod.claimRetryItem(), null);
+  assert.equal(list(RETRY).length, 1, "nothing popped");
+
+  fresh();
+  fakeRedisState.lists.set(RETRY, [queued(1), queued(2), queued(3)]);
+  chaosState.delayMs = 400;
+  const res = await d1MirrorMod.flushD1RetryQueue({ budgetMs: 600 });
+  assert.equal(res.timedOut, true);
+  assert.equal(res.processed, 1);
+  assert.equal(chaosState.ops.length, 1, "no second request with <300ms left");
+});
+
+await test("R3-B2: the alert email is skipped under 2s and abortable otherwise", async () => {
+  for (const [budgetMs, emails] of [[1500, 0], [8000, 1]]) {
+    fresh();
+    process.env.DEV_ALERT_EMAIL = "dev@x.th";
+    process.env.DEV_ALERT_RESEND_API_KEY = "k";
+    fakeRedisState.lists.set(RETRY, [queued(1, { retryCount: 4 })]);
+    chaosState.forceStatus = 500;
+    const res = await d1MirrorMod.flushD1RetryQueue({ budgetMs });
+    delete process.env.DEV_ALERT_EMAIL;
+    delete process.env.DEV_ALERT_RESEND_API_KEY;
+    assert.equal(res.deadLettered, 1);
+    assert.equal(globalThis.__d1TestEmails.length, emails);
+    if (emails) assert.ok(globalThis.__d1TestEmails[0][4] instanceof AbortSignal);
+  }
+});
+
+await test("R3-B3: response.status 500 beats code 400 on audit_log", async () => {
+  fresh();
+  const error = Object.assign(new Error("Unable to parse range: audit_log"), { code: 400, response: { status: 500 } });
+  fakeSheets.failNext = { op: "get", tab: "audit_log", error };
+  await assert.rejects(d1BackfillMod.verifySpreadsheetAgainstD1(TOKEN, SHEET_ID), /audit_log/);
+});
+
+await test("R3-m1: a manual attendance_id (<session>_<student_id>) is hashed; a UUID stays", async () => {
+  for (const [entityKey, plain] of [
+    [`${crypto.randomUUID()}_660000009`, false],
+    ["6f1e2d3c-1111-4222-8333-944455556666", true],
+  ]) {
+    fresh();
+    process.env.DEV_ALERT_EMAIL = "dev@x.th";
+    process.env.DEV_ALERT_RESEND_API_KEY = "k";
+    fakeRedisState.lists.set(RETRY, [queued(1, { retryCount: 4, tabName: "attendance", entityKey })]);
+    chaosState.forceStatus = 500;
+    chaosState.onRequest = (name) => (chaosState.forceStatus = name === "recordOutboxEvent" ? 0 : 500);
+    await d1MirrorMod.flushD1RetryQueue();
+    delete process.env.DEV_ALERT_EMAIL;
+    delete process.env.DEV_ALERT_RESEND_API_KEY;
+    const key = q("SELECT record_key FROM sync_outbox")[0].record_key;
+    if (plain) assert.equal(key, entityKey);
+    else {
+      assert.match(key, /^stu_[0-9a-f]{12}$/);
+      assert.ok(!JSON.stringify(globalThis.__d1TestEmails).includes("660000009"));
+    }
+  }
 });
 
 server.close();

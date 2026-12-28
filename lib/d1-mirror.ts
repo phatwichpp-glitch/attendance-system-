@@ -9,7 +9,7 @@
 //   - Inside Next.js Route Handlers: uses `after()` so the response isn't delayed
 //     by D1; outside request scope runs directly. All errors are caught.
 //   - Failed events go to `attendance:d1:retry`. The cron claims them into
-//     `attendance:d1:inflight` and removes them only after D1 (or the dead-letter
+//     `attendance:d1:inflight:v2` and removes them only after D1 (or the dead-letter
 //     list) has accepted them; a crashed claim is requeued after 2 minutes.
 
 import { createHash } from "crypto";
@@ -25,14 +25,16 @@ export const D1_DEADLETTER_TTL_S = 30 * 24 * 60 * 60; // 30 days
 export const D1_RETRY_CAP = 1000;
 export const D1_DEADLETTER_CAP = 500;
 export const D1_MAX_RETRIES = 5;
-export const D1_INFLIGHT_KEY = "attendance:d1:inflight";
+export const D1_INFLIGHT_KEY = "attendance:d1:inflight:v2"; // v1 was a LIST
 export const D1_LEASE_KEY = "attendance:d1:lease";
 export const D1_DROPPED_KEY = "attendance:d1:dropped";
 export const D1_REV_KEY_PREFIX = "attendance:d1:rev:";
 export const D1_STALE_INFLIGHT_MS = 120_000;
 export const D1_MAX_EVENT_AGE_MS = D1_RETRY_TTL_S * 1000;
 const MIN_CALL_BUDGET_MS = 500;
-const MIN_FETCH_TIMEOUT_MS = 200;
+/** No new D1 request with less than this left. */
+const MIN_OP_BUDGET_MS = 300;
+const MIN_ALERT_BUDGET_MS = 2000;
 const ROWS_PER_EVENT = 200;
 
 export interface D1RetryEvent {
@@ -84,7 +86,14 @@ end
 redis.call('EXPIRE', KEYS[1], ARGV[3])
 return over`;
 
+// Types are checked before RPOP (a failed script is not rolled back). A repeated
+// claimId (REST retry) gets its own item back instead of overwriting it.
 const CLAIM_SCRIPT = `-- d1:claim
+for i, want in ipairs({'list', 'hash', 'hash'}) do
+  local t = redis.call('TYPE', KEYS[i]).ok
+  if t ~= want and t ~= 'none' then return redis.error_reply('d1 queue key has type ' .. t) end
+end
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return redis.call('HGET', KEYS[2], ARGV[1]) end
 local raw = redis.call('RPOP', KEYS[1])
 if not raw then return false end
 redis.call('HSET', KEYS[2], ARGV[1], raw)
@@ -304,7 +313,7 @@ async function executeMirror(event: D1RetryEvent): Promise<void> {
             op: event.op,
             table: event.tabName,
             spreadsheetId: event.spreadsheetId,
-            recordKey: redactKey(event.tabName, event.entityKey),
+            recordKey: redactKey(event.entityKey),
             sourceRev: event.payload.sourceRev,
             error: queueErr instanceof Error ? queueErr.name : "unknown",
           })
@@ -419,12 +428,16 @@ async function moveClaim(
   }
 }
 
-/** Student ids never leave the queue: hash any record key that contains one. */
-function redactKey(tableName: string, key: string): string {
-  const hasStudentId = tableName === "students" || (tableName === "attendance" && key.includes("__"));
-  return hasStudentId && key
-    ? `stu_${createHash("sha256").update(key).digest("hex").slice(0, 12)}`
-    : key;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Student ids never leave the queue. They hide in composite keys (manual
+ * attendance_id is `<session>_<student_id>`), so only a pure UUID stays plain.
+ */
+function redactKey(key: string): string {
+  return !key || UUID.test(key)
+    ? key
+    : `stu_${createHash("sha256").update(key).digest("hex").slice(0, 12)}`;
 }
 
 const errorCode = (error: string) => error.split(":")[0].replace(/[^A-Za-z0-9_]/g, "_").slice(0, 64);
@@ -436,7 +449,7 @@ function outboxMeta(e: D1RetryEvent, status: string): Record<string, unknown> {
     spreadsheetId: e.spreadsheetId,
     tableName: e.tabName,
     opName: e.op,
-    recordKey: redactKey(e.tabName, e.entityKey),
+    recordKey: redactKey(e.entityKey),
     sourceRev: Number(e.payload?.sourceRev ?? 0),
     errorCode: errorCode(e.lastError ?? ""),
     retryCount: e.retryCount,
@@ -477,10 +490,9 @@ async function drainRetryQueue(
   maxItems: number,
   deadline: number
 ): Promise<void> {
-  const expiredBudget = () => Date.now() >= deadline;
-  const callOptions = () => ({
-    timeoutMs: Math.min(getD1TimeoutMs(), Math.max(MIN_FETCH_TIMEOUT_MS, deadline - Date.now())),
-  });
+  // Gates new work only: ack/move still record the outcome of work already done.
+  const expiredBudget = () => deadline - Date.now() < MIN_OP_BUDGET_MS;
+  const callOptions = () => ({ timeoutMs: Math.min(getD1TimeoutMs(), deadline - Date.now()) });
   const toRequeue: Array<{ claimId: string; item: D1RetryEvent }> = [];
   const newlyDeadLettered: D1RetryEvent[] = [];
 
@@ -494,6 +506,10 @@ async function drainRetryQueue(
     const claim = await claimRetryItem();
     if (!claim) break;
     const { claimId, raw } = claim;
+    if (expiredBudget()) {
+      stats.timedOut = true;
+      break; // stays inflight; the next flush takes it back
+    }
 
     let item: D1RetryEvent;
     try {
@@ -556,33 +572,40 @@ async function drainRetryQueue(
     }
   }
 
-  try {
-    stats.dropped = await store().dropped();
-  } catch {
-    // reporting only
+  if (Date.now() < deadline) {
+    try {
+      stats.dropped = await store().dropped();
+    } catch {
+      // reporting only
+    }
   }
 
   if (newlyDeadLettered.length > 0) {
-    await alertDeveloperDeadLetters(newlyDeadLettered);
+    await alertDeveloperDeadLetters(newlyDeadLettered, deadline - Date.now());
   }
 }
 
-async function alertDeveloperDeadLetters(items: D1RetryEvent[]): Promise<void> {
+async function alertDeveloperDeadLetters(items: D1RetryEvent[], remainingMs: number): Promise<void> {
   const apiKey = process.env.DEV_ALERT_RESEND_API_KEY;
   const to = process.env.DEV_ALERT_EMAIL;
   if (!apiKey || !to) return;
+  if (remainingMs < MIN_ALERT_BUDGET_MS) {
+    console.error(`[d1-mirror] ALERT ${items.length} dead-lettered event(s); no time left to email`);
+    return;
+  }
 
   try {
     const lines = items.map(
       (it) =>
-        `• [${it.tabName}] ${it.op} (sheet=${it.spreadsheetId}, key=${redactKey(it.tabName, it.entityKey)}, rev=${it.payload?.sourceRev ?? 0}, retries=${it.retryCount}): ${errorCode(it.lastError)}`
+        `• [${it.tabName}] ${it.op} (sheet=${it.spreadsheetId}, key=${redactKey(it.entityKey)}, rev=${it.payload?.sourceRev ?? 0}, retries=${it.retryCount}): ${errorCode(it.lastError)}`
     );
     const html = `<p>พบงานสำรองข้อมูล Cloudflare D1 ล้มเหลวครบ ${D1_MAX_RETRIES} ครั้งหรือค้างเกิน 7 วัน และย้ายเข้า dead-letter queue (${items.length} รายการ):</p><pre style="white-space: pre-wrap; font-size: 13px;">${escapeHtml(lines.join("\n"))}</pre><p>ข้อมูลหลักใน Google Sheet ยังปลอดภัย สามารถรัน <code>scripts/d1-backfill.mjs</code> เพื่อซิงก์ย้อนหลังได้</p>`;
     await sendEmail(
       apiKey,
       to,
       `[ระบบเช็คชื่อ] D1 Dual-Write dead-letter (${items.length} รายการ)`,
-      html
+      html,
+      AbortSignal.timeout(remainingMs)
     );
   } catch (err) {
     console.error("[d1-mirror] failed to send dead-letter developer alert", err);

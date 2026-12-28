@@ -7,7 +7,7 @@
 const state = (globalThis.__fakeSheets ??= {
   tabs: new Map(), // title -> string[][] (row 0 = header row 1)
   writes: [], // { op, tab, range }
-  failNext: null, // { op, tab, error? } -> throw once on the next matching call
+  failNext: null, // { op, tab, error?, skip? } -> throw once on a matching call (after `skip` of them)
 });
 
 const colToIdx = (c) => [...c].reduce((n, ch) => n * 26 + (ch.charCodeAt(0) - 64), 0) - 1;
@@ -38,6 +38,7 @@ function grid(tab) {
 
 function maybeFail(op, tab) {
   if (state.failNext && state.failNext.op === op && state.failNext.tab === tab) {
+    if (state.failNext.skip-- > 0) return;
     const { error } = state.failNext;
     state.failNext = null;
     throw error ?? new Error(`fake sheets: injected ${op} failure on ${tab}`);
