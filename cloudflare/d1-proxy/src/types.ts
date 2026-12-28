@@ -84,4 +84,6 @@ export type AllowedOpName =
   | "upsertSyncState"
   | "recordOutboxEvent"
   | "verifyTab"
+  | "listKeys"
+  | "reconcileDelete"
   | "batchOps";

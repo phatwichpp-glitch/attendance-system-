@@ -7,7 +7,7 @@
 const state = (globalThis.__fakeSheets ??= {
   tabs: new Map(), // title -> string[][] (row 0 = header row 1)
   writes: [], // { op, tab, range }
-  failNext: null, // { op, tab } -> throw once on the next matching call
+  failNext: null, // { op, tab, error? } -> throw once on the next matching call
 });
 
 const colToIdx = (c) => [...c].reduce((n, ch) => n * 26 + (ch.charCodeAt(0) - 64), 0) - 1;
@@ -32,8 +32,9 @@ function grid(tab) {
 
 function maybeFail(op, tab) {
   if (state.failNext && state.failNext.op === op && state.failNext.tab === tab) {
+    const { error } = state.failNext;
     state.failNext = null;
-    throw new Error(`fake sheets: injected ${op} failure on ${tab}`);
+    throw error ?? new Error(`fake sheets: injected ${op} failure on ${tab}`);
   }
 }
 
@@ -57,6 +58,7 @@ const trimRow = (row) => {
 const values = {
   async get({ range }) {
     const { tab, r0, r1, c0, c1 } = parseRange(range);
+    maybeFail("get", tab);
     const g = grid(tab);
     const rows = g.slice(r0, r1 === Infinity ? undefined : r1 + 1).map((row) => trimRow(row.slice(c0, c1 + 1)));
     while (rows.length && rows[rows.length - 1].length === 0) rows.pop();

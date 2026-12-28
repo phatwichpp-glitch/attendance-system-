@@ -11,7 +11,8 @@ enabled = true
 # Production D1 binding — replace database_id in Phase 3 after `wrangler d1 create attendance-backup-db`
 # Secrets (set via `wrangler secret put`, NEVER committed here):
 #   - D1_PROXY_SECRET
-#   - D1_ADMIN_SECRET (optional; falls back to D1_PROXY_SECRET if unset)
+#   - D1_ADMIN_SECRET (different value; /v1/admin/summary answers 503 without it)
+#   Both must be at least 32 characters.
 [[d1_databases]]
 binding = "DB"
 database_name = "attendance-backup-db"

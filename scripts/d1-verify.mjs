@@ -7,21 +7,25 @@
 //   node scripts/d1-verify.mjs --spreadsheet-id <id> --access-token <token>
 //
 // Exit code 0 = all 7 tabs verified 100% (row counts + SHA-256 checksums match).
-// Exit code 1 = drift or error detected.
+// Exit code 1 = drift, error, or a skipped teacher (unless --allow-skipped).
+// Read-only: writes sync_state only with --write-state.
 
 import { createJiti } from "jiti";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { maskEmail, runTargets } from "./d1-cli-common.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
 function parseArgs(argv) {
-  const out = { all: false, email: null, spreadsheetId: null, accessToken: null, help: false };
+  const out = { all: false, email: null, spreadsheetId: null, accessToken: null, help: false, allowSkipped: false, writeState: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--all") out.all = true;
     else if (a === "--help" || a === "-h") out.help = true;
+    else if (a === "--allow-skipped") out.allowSkipped = true;
+    else if (a === "--write-state") out.writeState = true;
     else if (a === "--email") out.email = argv[++i] ?? null;
     else if (a === "--spreadsheet-id") out.spreadsheetId = argv[++i] ?? null;
     else if (a === "--access-token") out.accessToken = argv[++i] ?? null;
@@ -29,14 +33,13 @@ function parseArgs(argv) {
   return out;
 }
 
-const maskEmail = (email) => email.replace(/^(.).*?(@.*)$/, "$1***$2");
-
 const args = parseArgs(process.argv.slice(2));
 if (args.help || (!args.all && !args.email && !(args.spreadsheetId && args.accessToken))) {
   console.log(`Usage:
   node scripts/d1-verify.mjs --all
   node scripts/d1-verify.mjs --email <teacher-email>
-  node scripts/d1-verify.mjs --spreadsheet-id <id> --access-token <token>`);
+  node scripts/d1-verify.mjs --spreadsheet-id <id> --access-token <token>
+  Flags: --write-state (record sync_state in D1; default is read-only), --allow-skipped`);
   process.exit(args.help ? 0 : 1);
 }
 
@@ -66,45 +69,36 @@ async function findCanonicalSpreadsheetReadOnly(accessToken) {
   return res.data.files?.[0]?.id ?? null;
 }
 
-let allOk = true;
-
-async function verifyTarget(accessToken, spreadsheetId, label) {
-  console.log(`\n[d1-verify] Checking ${label}...`);
+async function verifyTarget(accessToken, spreadsheetId, email) {
+  console.log(`\n[d1-verify] Checking ${email ? `${maskEmail(email)} (${spreadsheetId})` : spreadsheetId}...`);
   const res = await verifySpreadsheetAgainstD1(accessToken, spreadsheetId, {
     bypassEnabledFlag: true,
+    writeState: args.writeState,
   });
   for (const [tab, info] of Object.entries(res.tabs)) {
-    const status = info.matched ? "PASS" : "DRIFT";
     console.log(
-      `  ${status.padEnd(6)} ${tab.padEnd(18)} sheet=${info.sheetRowCount} d1=${info.d1RowCount} sheet_sha=${info.sheetChecksum.slice(0, 12)} d1_sha=${info.d1Checksum.slice(0, 12)}${info.error ? ` (${info.error})` : ""}`
+      `  ${(info.matched ? "PASS" : info.status.toUpperCase()).padEnd(6)} ${tab.padEnd(18)} sheet=${info.sheetRowCount} d1=${info.d1RowCount} dup=${info.sheetDuplicateKeys} extraInD1=${info.extraInD1} sheet_sha=${info.sheetChecksum.slice(0, 12)} d1_sha=${info.d1Checksum.slice(0, 12)}${info.error ? ` (${info.error})` : ""}`
     );
   }
-  if (!res.allMatched) allOk = false;
+  return res.allMatched;
 }
 
-if (args.spreadsheetId && args.accessToken) {
-  await verifyTarget(args.accessToken, args.spreadsheetId, args.spreadsheetId);
-} else {
-  const emails = args.all ? await listKnownAdminEmails() : [args.email];
-  for (const email of emails) {
-    try {
-      const refresh = await getAdminRefreshToken(email);
-      if (!refresh) {
-        console.warn(`[d1-verify] Skip ${maskEmail(email)} — no stored refresh token.`);
-        continue;
-      }
-      const { access_token } = await refreshGoogleAccessToken(refresh);
-      const sheetId = await findCanonicalSpreadsheetReadOnly(access_token);
-      if (!sheetId) {
-        console.warn(`[d1-verify] Skip ${maskEmail(email)} — no AttendanceDB spreadsheet found.`);
-        continue;
-      }
-      await verifyTarget(access_token, sheetId, `${maskEmail(email)} (${sheetId})`);
-    } catch (err) {
-      allOk = false;
-      console.error(`[d1-verify] Failed for ${maskEmail(email)}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-}
+const single =
+  args.spreadsheetId && args.accessToken
+    ? { accessToken: args.accessToken, spreadsheetId: args.spreadsheetId, email: args.email }
+    : null;
 
-process.exit(allOk ? 0 : 1);
+process.exit(
+  await runTargets({
+    tag: "d1-verify",
+    single,
+    emails: single ? [] : args.all ? await listKnownAdminEmails() : [args.email],
+    deps: {
+      getAdminRefreshToken,
+      refreshGoogleAccessToken,
+      findSpreadsheet: findCanonicalSpreadsheetReadOnly,
+    },
+    run: verifyTarget,
+    allowSkipped: args.allowSkipped,
+  })
+);

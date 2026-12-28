@@ -184,12 +184,13 @@ async function mergeDuplicateSpreadsheetsLocked(
         console.warn(
           `[initializeSpreadsheet] Merged and archived duplicate "AttendanceDB" (${dupId}) into canonical (${canonicalId}).`
         );
-        if (isD1Enabled()) {
+        // Never backfill inside the request: only flag it for the scheduler.
+        if (process.env.D1_AUTO_BACKFILL_ENABLED === "true" && isD1Enabled()) {
           try {
-            const { backfillSpreadsheetToD1 } = await import("@/lib/d1-backfill");
-            await backfillSpreadsheetToD1(accessToken, canonicalId);
+            const { requestBackfill } = await import("@/lib/d1-backfill");
+            await requestBackfill(canonicalId);
           } catch (d1Err) {
-            console.error("[initializeSpreadsheet] post-merge D1 backfill failed — continuing", d1Err);
+            console.error("[initializeSpreadsheet] could not flag D1 backfill — continuing", d1Err);
           }
         }
       } catch (err) {
@@ -730,6 +731,9 @@ export async function createSession(
       session: {
         ...session,
         is_past_session: Boolean(session.is_past_session),
+        // Exactly what went into the Sheet cells ("" rather than 0/undefined).
+        period_end: session.period_end ?? "",
+        part_number: session.part_number ?? "",
         period_count: session.period_count ?? 1,
         late_enabled: session.late_enabled !== false,
         gps_enabled_cell: gpsCell,
@@ -1601,30 +1605,50 @@ export async function deleteCourseById(
 ): Promise<void> {
   // Attendance must be deleted first (references sessions/students); the rest can run in parallel.
   await deleteMatchingRows(accessToken, spreadsheetId, "attendance!A2:Z", (r) => r[2] === courseId);
-  await Promise.all([
+  const results = await Promise.allSettled([
     // Full width (through Z) — deleteMatchingRows clears and rewrites the range, so
     // a narrower range would leave trailing columns behind on the wrong rows.
     deleteMatchingRows(accessToken, spreadsheetId, "sessions!A2:Z", (r) => r[1] === courseId && r[2] === section),
     deleteMatchingRows(accessToken, spreadsheetId, "students!A2:F", (r) => r[3] === courseId && r[4] === section),
     deleteMatchingRows(accessToken, spreadsheetId, "courses!A2:F", (r) => r[0] === courseId && r[2] === section),
   ]);
+  const failed = results.find((r) => r.status === "rejected");
 
   // Semester config
-  try {
-    const sheets = getSheetsClient(accessToken);
-    const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: "semester_config!A2:R" });
-    const rows = (res.data.values ?? []) as string[][];
-    const kept = rows.filter((r) => !(r[0] === courseId && r[1] === section));
-    if (kept.length < rows.length) {
-      await rewriteDataRows(sheets, spreadsheetId, "semester_config", "R", rows.length, kept);
+  let semesterConfig = false;
+  if (!failed) {
+    try {
+      const sheets = getSheetsClient(accessToken);
+      const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: "semester_config!A2:R" });
+      const rows = (res.data.values ?? []) as string[][];
+      const kept = rows.filter((r) => !(r[0] === courseId && r[1] === section));
+      if (kept.length < rows.length) {
+        await rewriteDataRows(sheets, spreadsheetId, "semester_config", "R", rows.length, kept);
+      }
+      semesterConfig = true;
+    } catch (e) {
+      console.error(`[deleteCourseById] semester_config not deleted for ${courseId}/${section}`, e);
     }
-  } catch { /* ignore */ }
+  }
 
+  // D1 only mirrors the deletions the Sheet actually confirmed.
   await safeD1Mirror(
     "deleteCourseById",
-    { spreadsheetId, courseId, section },
+    {
+      spreadsheetId,
+      courseId,
+      section,
+      parts: {
+        attendance: true,
+        sessions: results[0].status === "fulfilled",
+        students: results[1].status === "fulfilled",
+        courses: results[2].status === "fulfilled",
+        semesterConfig,
+      },
+    },
     { spreadsheetId, tabName: "courses", entityKey: `${courseId}__${section}` }
   );
+  if (failed) throw failed.reason;
 }
 
 // ─── Session CRUD ─────────────────────────────────────────────────────────────
@@ -1680,6 +1704,9 @@ export async function updateSessionById(
   });
 
   const d1Updates: Record<string, unknown> = { ...updates };
+  // Send what the Sheet cell actually holds (0 is written as "").
+  if (updates.period_end !== undefined) d1Updates.period_end = row[17];
+  if (updates.part_number !== undefined) d1Updates.part_number = row[20];
   if (updates.gps_mode !== undefined || updates.gps_enabled !== undefined) {
     d1Updates.gps_enabled_cell = row[24];
   }

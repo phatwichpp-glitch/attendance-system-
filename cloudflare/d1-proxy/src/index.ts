@@ -4,7 +4,7 @@
 // - POST /v1/admin/summary -> HMAC-SHA256 authenticated admin summary & checksums
 
 import type { ProxyEnv } from "./types";
-import { verifyHmacRequest } from "./auth";
+import { MAX_CLOCK_SKEW_MS, MIN_SECRET_LENGTH, verifyHmacRequest } from "./auth";
 import { executeOp, handleAdminSummary, OpValidationError } from "./ops";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB hard cap
@@ -19,16 +19,41 @@ function jsonResponse(body: Record<string, unknown>, status = 200): Response {
   });
 }
 
-async function readBoundedText(request: Request): Promise<string | null> {
-  const contentLength = request.headers.get("content-length");
-  if (contentLength && Number(contentLength) > MAX_BODY_BYTES) {
-    return null;
+/** Reads the body chunk by chunk and stops as soon as it passes the cap. */
+async function readBoundedBytes(request: Request): Promise<Uint8Array | null> {
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) return null;
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
   }
-  const buf = await request.arrayBuffer();
-  if (buf.byteLength > MAX_BODY_BYTES) {
-    return null;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(buf);
+  return out;
+}
+
+/** Single-use nonce, kept longer than the whole ±5 minute acceptance window. */
+async function claimNonce(env: ProxyEnv, nonce: string, nowMs: number): Promise<boolean> {
+  const results = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM seen_nonces WHERE expires_at < ?`).bind(nowMs),
+    env.DB
+      .prepare(`INSERT OR IGNORE INTO seen_nonces (nonce, expires_at) VALUES (?, ?)`)
+      .bind(nonce.toLowerCase(), nowMs + 2 * MAX_CLOCK_SKEW_MS),
+  ]);
+  return (results[1]?.meta?.changes ?? 0) > 0;
 }
 
 export async function handleProxyRequest(
@@ -53,29 +78,47 @@ export async function handleProxyRequest(
     return jsonResponse({ ok: false, error: "method_not_allowed" }, 405);
   }
 
-  const rawBody = await readBoundedText(request);
-  if (rawBody === null) {
+  const bytes = await readBoundedBytes(request);
+  if (bytes === null) {
     return jsonResponse({ ok: false, error: "payload_too_large" }, 413);
   }
 
-  const secret =
-    url.pathname === "/v1/admin/summary"
-      ? env.D1_ADMIN_SECRET?.trim() || env.D1_PROXY_SECRET
-      : env.D1_PROXY_SECRET;
+  const proxySecret = env.D1_PROXY_SECRET?.trim() ?? "";
+  let secret = proxySecret;
+  if (url.pathname === "/v1/admin/summary") {
+    // No fallback: the admin surface needs its own, different secret.
+    secret = env.D1_ADMIN_SECRET?.trim() ?? "";
+    if (secret.length < MIN_SECRET_LENGTH || secret === proxySecret) {
+      return jsonResponse({ ok: false, error: "admin_secret_not_configured" }, 503);
+    }
+  }
 
-  const auth = await verifyHmacRequest(
-    rawBody,
-    request.headers.get("x-timestamp"),
-    request.headers.get("x-signature"),
+  const nonce = request.headers.get("x-nonce");
+  const auth = await verifyHmacRequest({
+    method: request.method,
+    path: url.pathname,
+    body: bytes,
+    timestamp: request.headers.get("x-timestamp"),
+    nonce,
+    signature: request.headers.get("x-signature"),
     secret,
-    nowMs
-  );
+    nowMs,
+  });
   if (!auth.ok) {
     return jsonResponse(
       { ok: false, error: auth.error ?? "unauthorized" },
       auth.status ?? 401
     );
   }
+  try {
+    if (!(await claimNonce(env, nonce as string, nowMs))) {
+      return jsonResponse({ ok: false, error: "replay_detected" }, 401);
+    }
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", route: url.pathname, error: String(err) }));
+    return jsonResponse({ ok: false, error: "internal_error" }, 500);
+  }
+  const rawBody = new TextDecoder().decode(bytes);
 
   let parsed: unknown;
   try {

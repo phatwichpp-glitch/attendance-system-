@@ -3,11 +3,12 @@
 // Design guarantees:
 //   1. Kill switch: if D1_DUAL_WRITE_ENABLED !== "true" OR D1_PROXY_URL/SECRET
 //      are missing, returns immediately with { ok: false, skipped: true } — 0 HTTP calls.
-//   2. HMAC-SHA256 + timestamp signing: signs `${timestamp}.${rawBody}` with D1_PROXY_SECRET.
+//   2. HMAC-SHA256 over method, path, timestamp, nonce and SHA-256(body). The
+//      admin surface only ever uses D1_ADMIN_SECRET.
 //   3. Strict timeout: bounded by AbortSignal.timeout(D1_TIMEOUT_MS, default 2000ms).
 //   4. Fail-open: catches all errors and returns a structured result; NEVER throws.
 
-import { createHmac } from "crypto";
+import { createHash, createHmac, randomUUID } from "crypto";
 
 const DEFAULT_TIMEOUT_MS = 2000;
 const MIN_TIMEOUT_MS = 100;
@@ -36,15 +37,21 @@ export function getD1TimeoutMs(): number {
   return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, parsed));
 }
 
-export function signD1Body(
-  rawBody: string,
-  secret: string,
-  timestampMs: string = String(Date.now())
-): { timestamp: string; signature: string } {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestampMs}.${rawBody}`)
+export function signD1Request(input: {
+  method: string;
+  path: string;
+  body: string;
+  secret: string;
+  timestamp?: string;
+  nonce?: string;
+}): { timestamp: string; nonce: string; signature: string } {
+  const timestamp = input.timestamp ?? String(Date.now());
+  const nonce = input.nonce ?? randomUUID();
+  const bodyHash = createHash("sha256").update(input.body).digest("hex");
+  const signature = createHmac("sha256", input.secret)
+    .update([input.method.toUpperCase(), input.path, timestamp, nonce, bodyHash].join("\n"))
     .digest("hex");
-  return { timestamp: timestampMs, signature };
+  return { timestamp, nonce, signature };
 }
 
 async function postSigned<T = Record<string, unknown>>(
@@ -66,23 +73,40 @@ async function postSigned<T = Record<string, unknown>>(
 
   try {
     const rawBody = JSON.stringify(bodyObj);
-    const { timestamp, signature } = signD1Body(rawBody, secret);
+    const url = `${baseUrl}${path}`;
+    const signed = signD1Request({
+      method: "POST",
+      path: new URL(url).pathname,
+      body: rawBody,
+      secret,
+    });
 
-    const res = await fetch(`${baseUrl}${path}`, {
+    const res = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Timestamp": timestamp,
-        "X-Signature": signature,
+        "X-Timestamp": signed.timestamp,
+        "X-Nonce": signed.nonce,
+        "X-Signature": signed.signature,
       },
       body: rawBody,
       signal: AbortSignal.timeout(timeoutMs),
     });
 
-    const text = await res.text().catch(() => "");
+    let text: string;
+    try {
+      text = await res.text();
+    } catch {
+      // A 2xx whose body never arrived is NOT a confirmed write — retry it.
+      return {
+        ok: false,
+        status: res.status,
+        error: res.ok ? "response_read_error" : `http_${res.status}`,
+      };
+    }
     let parsed: Record<string, unknown> | undefined;
     try {
-      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+      parsed = JSON.parse(text) as Record<string, unknown>;
     } catch {
       parsed = undefined;
     }
@@ -94,8 +118,11 @@ async function postSigned<T = Record<string, unknown>>(
           : `http_${res.status}`;
       return { ok: false, status: res.status, error: errMsg, data: parsed as T | undefined };
     }
+    if (parsed?.ok !== true) {
+      return { ok: false, status: res.status, error: "invalid_json" };
+    }
 
-    return { ok: true, status: res.status, data: (parsed ?? {}) as T };
+    return { ok: true, status: res.status, data: parsed as T };
   } catch (err) {
     const msg =
       err instanceof Error
@@ -119,8 +146,8 @@ export async function fetchD1AdminSummary<T = Record<string, unknown>>(
   body: Record<string, unknown> = {},
   options?: { timeoutMs?: number; bypassEnabledFlag?: boolean }
 ): Promise<D1ClientResult<T>> {
-  const adminSecret =
-    process.env.D1_ADMIN_SECRET?.trim() || process.env.D1_PROXY_SECRET?.trim();
+  const adminSecret = process.env.D1_ADMIN_SECRET?.trim();
+  if (!adminSecret) return { ok: false, skipped: true, error: "admin_secret_not_configured" };
   return postSigned<T>("/v1/admin/summary", body, {
     ...options,
     secret: adminSecret,

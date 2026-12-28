@@ -8,7 +8,7 @@ import type {
   SheetTabName,
 } from "./types";
 import { SHEET_TABS } from "./types";
-import { computeTabChecksum } from "./canonical";
+import { canonicalTupleForRow, computeTabChecksum } from "./canonical";
 
 export class OpValidationError extends Error {
   constructor(message: string, readonly status: number = 400) {
@@ -48,13 +48,20 @@ export const ALLOWED_OPS: ReadonlySet<string> = new Set<AllowedOpName>([
   "upsertSyncState",
   "recordOutboxEvent",
   "verifyTab",
+  "listKeys",
+  "reconcileDelete",
   "batchOps",
 ]);
 
 const TAB_SET: ReadonlySet<string> = new Set<SheetTabName>(SHEET_TABS);
 const MAX_BATCH_OPS = 50;
-const MAX_BACKFILL_CHUNK = 250;
-const DB_BATCH_CHUNK_SIZE = 200;
+// Upper bound for any row/id array in one request. Everything below it runs in a
+// single db.batch() (one transaction); anything above is rejected, never split.
+export const MAX_ROWS_PER_REQUEST = 500;
+
+// Separators for tombstones.record_key. SQL side uses char(31).
+const KEY_SEP = "\u001f";
+const SCOPE_MARK = "\u001e";
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -142,366 +149,323 @@ function normalizeGpsCell(row: Record<string, unknown>): string {
   return "TRUE";
 }
 
-async function runBatched(
-  db: D1DatabaseLike,
-  stmts: D1PreparedStatementLike[]
-): Promise<void> {
-  if (stmts.length === 0) return;
-  for (let i = 0; i < stmts.length; i += DB_BATCH_CHUNK_SIZE) {
-    const slice = stmts.slice(i, i + DB_BATCH_CHUNK_SIZE);
-    await db.batch(slice);
+// ─── Table specs for the 7 Sheet Tables ─────────────────────────────────────
+
+type Row = Record<string, unknown>;
+
+interface TableSpec {
+  /** Primary key columns after spreadsheet_id. */
+  pk: string[];
+  /** Column -> value. Column names are constants here, never client input. */
+  values(r: Row): Row;
+  /** Scope tombstones (bulk deletes) that also forbid (re)inserting this row. */
+  scopes?(v: Row): string[];
+}
+
+const recordKey = (parts: unknown[]) => parts.map(String).join(KEY_SEP);
+const scopeKey = (...parts: unknown[]) => SCOPE_MARK + recordKey(parts);
+
+const TABLES: Record<SheetTabName, TableSpec> = {
+  courses: {
+    pk: ["course_id", "section"],
+    values: (r) => ({
+      course_id: reqStr(r, "course_id"),
+      title: optStr(r, "title"),
+      section: reqStr(r, "section"),
+      semester: optStr(r, "semester"),
+      year: optStr(r, "year"),
+      lecturer: optStr(r, "lecturer"),
+    }),
+  },
+  students: {
+    pk: ["student_id", "course_id", "section"],
+    values: (r) => ({
+      student_id: reqStr(r, "student_id"),
+      firstname: optStr(r, "firstname"),
+      lastname: optStr(r, "lastname"),
+      course_id: reqStr(r, "course_id"),
+      section: reqStr(r, "section"),
+      order_num: optInt(r, "order_num", 0),
+    }),
+    scopes: (v) => [scopeKey("cs", v.course_id, v.section)],
+  },
+  sessions: {
+    pk: ["session_id"],
+    values: (r) => ({
+      session_id: reqStr(r, "session_id"),
+      course_id: reqStr(r, "course_id"),
+      section: reqStr(r, "section"),
+      period: optStr(r, "period"),
+      date: optStr(r, "date"),
+      otp: optStr(r, "otp"),
+      lat: optNum(r, "lat", 0),
+      lng: optNum(r, "lng", 0),
+      radius_m: optInt(r, "radius_m", 0),
+      late_after_min: optInt(r, "late_after_min", 0),
+      otp_expire_min: optInt(r, "otp_expire_min", 0),
+      opened_at: optStr(r, "opened_at"),
+      closed_at: optStr(r, "closed_at"),
+      week_number: optNullableInt(r, "week_number"),
+      week_label: optStr(r, "week_label"),
+      is_past_session: optBoolInt(r, "is_past_session", false),
+      period_count: optInt(r, "period_count", 1),
+      period_end: optNullableInt(r, "period_end"),
+      check_in_mode: optStr(r, "check_in_mode"),
+      linked_session_id: optStr(r, "linked_session_id"),
+      part_number: optNullableInt(r, "part_number"),
+      late_enabled: optBoolInt(r, "late_enabled", true),
+      start_time: optStr(r, "start_time"),
+      end_time: optStr(r, "end_time"),
+      gps_enabled: normalizeGpsCell(r),
+      otp_enabled: optBoolInt(r, "otp_enabled", true),
+    }),
+    scopes: (v) => [scopeKey("cs", v.course_id, v.section)],
+  },
+  attendance: {
+    pk: ["attendance_id"],
+    values: (r) => ({
+      attendance_id: reqStr(r, "attendance_id"),
+      session_id: reqStr(r, "session_id"),
+      course_id: reqStr(r, "course_id"),
+      student_id: reqStr(r, "student_id"),
+      firstname: optStr(r, "firstname"),
+      lastname: optStr(r, "lastname"),
+      status: optStr(r, "status", "absent"),
+      gps_pass: optBoolInt(r, "gps_pass", false),
+      distance_m: optNum(r, "distance_m", 0),
+      checked_at: optStr(r, "checked_at"),
+      overridden: optBoolInt(r, "overridden", false),
+      overridden_at: optStr(r, "overridden_at"),
+      device_fingerprint: optStr(r, "device_fingerprint"),
+      edited_at: optStr(r, "edited_at"),
+      edited_from: optStr(r, "edited_from"),
+      edited_to: optStr(r, "edited_to"),
+      edit_note: optStr(r, "edit_note"),
+      is_manual_entry: optBoolInt(r, "is_manual_entry", false),
+      flagged: optBoolInt(r, "flagged", false),
+      flagged_at: optStr(r, "flagged_at"),
+      action_taken: optStr(r, "action_taken"),
+      action_taken_at: optStr(r, "action_taken_at"),
+      device_fingerprint_gpu: optStr(r, "device_fingerprint_gpu"),
+      ip_address: optStr(r, "ip_address"),
+      lat: optNullableNum(r, "lat"),
+      lng: optNullableNum(r, "lng"),
+    }),
+    scopes: (v) => [
+      scopeKey("session", v.session_id),
+      scopeKey("course", v.course_id),
+      scopeKey("student", v.student_id, v.course_id),
+      ...(v.status === "absent" && !v.is_manual_entry && !v.overridden
+        ? [scopeKey("autoabsent", v.session_id)]
+        : []),
+    ],
+  },
+  semester_config: {
+    pk: ["course_id", "section"],
+    values: (r) => {
+      const sched = r.teaching_schedule;
+      const gpsMode = optStr(r, "gps_mode", "enforce").toLowerCase();
+      return {
+        course_id: reqStr(r, "course_id"),
+        section: reqStr(r, "section"),
+        semester_start: optStr(r, "semester_start"),
+        total_weeks: optInt(r, "total_weeks", 15),
+        teaching_schedule:
+          typeof sched === "string" ? sched : JSON.stringify(Array.isArray(sched) ? sched : []),
+        default_gps_radius: optInt(r, "default_gps_radius", 200),
+        default_otp_min: optInt(r, "default_otp_min", 15),
+        default_late_min: optInt(r, "default_late_min", 15),
+        attendance_threshold: optInt(r, "attendance_threshold", 80),
+        created_at: optStr(r, "created_at"),
+        updated_at: optStr(r, "updated_at"),
+        auto_open_enabled: optBoolInt(r, "auto_open_enabled", false),
+        default_lat: optNullableNum(r, "default_lat"),
+        default_lng: optNullableNum(r, "default_lng"),
+        auto_open_lead_min: optInt(r, "auto_open_lead_min", 0),
+        otp_enabled: optBoolInt(r, "otp_enabled", true),
+        gps_mode: ["off", "record", "enforce"].includes(gpsMode) ? gpsMode : "enforce",
+        late_enabled: optBoolInt(r, "late_enabled", true),
+      };
+    },
+  },
+  academic_calendar: {
+    pk: ["id"],
+    values: (r) => ({
+      id: reqStr(r, "id"),
+      start_date: reqStr(r, "start_date"),
+      end_date: reqStr(r, "end_date"),
+      label: optStr(r, "label"),
+      created_at: optStr(r, "created_at"),
+    }),
+  },
+  audit_log: {
+    pk: ["log_id"],
+    values: (r) => ({
+      log_id: reqStr(r, "log_id"),
+      timestamp: reqStr(r, "timestamp"),
+      action: reqStr(r, "action"),
+      entity_type: reqStr(r, "entity_type"),
+      entity_id: optStr(r, "entity_id"),
+      changed_from:
+        typeof r.changed_from === "string" ? r.changed_from : JSON.stringify(r.changed_from ?? {}),
+      changed_to:
+        typeof r.changed_to === "string" ? r.changed_to : JSON.stringify(r.changed_to ?? {}),
+      note: optStr(r, "note"),
+      actor: optStr(r, "actor"),
+    }),
+  },
+};
+
+interface Ctx {
+  db: D1DatabaseLike;
+  spreadsheetId: string;
+  /** Monotonic source revision of this mutation. */
+  rev: number;
+  now: string;
+}
+
+function reqRev(p: Row): number {
+  const v = p.sourceRev;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) {
+    throw new OpValidationError("Invalid or missing sourceRev");
   }
+  return v;
 }
 
-// ─── Prepared Statement Builders for the 7 Sheet Tables ──────────────────────
-
-function stmtUpsertCourse(
-  db: D1DatabaseLike,
-  spreadsheetId: string,
-  r: Record<string, unknown>,
-  syncedAt: string
-): D1PreparedStatementLike {
-  return db
-    .prepare(
-      `INSERT INTO courses (spreadsheet_id, course_id, title, section, semester, year, lecturer, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (spreadsheet_id, course_id, section) DO UPDATE SET
-         title = excluded.title,
-         semester = excluded.semester,
-         year = excluded.year,
-         lecturer = excluded.lecturer,
-         synced_at = excluded.synced_at`
-    )
-    .bind(
-      spreadsheetId,
-      reqStr(r, "course_id"),
-      optStr(r, "title"),
-      reqStr(r, "section"),
-      optStr(r, "semester"),
-      optStr(r, "year"),
-      optStr(r, "lecturer"),
-      syncedAt
-    );
+function reqRows(v: unknown, label: string): unknown[] {
+  if (!Array.isArray(v)) throw new OpValidationError(`${label} must be an array`);
+  if (v.length > MAX_ROWS_PER_REQUEST) {
+    throw new OpValidationError(`payload_too_large: ${label} exceeds ${MAX_ROWS_PER_REQUEST}`);
+  }
+  return v;
 }
 
-function stmtUpsertStudent(
-  db: D1DatabaseLike,
-  spreadsheetId: string,
-  r: Record<string, unknown>,
-  syncedAt: string
-): D1PreparedStatementLike {
-  return db
+/** Insert-or-update that never overwrites a newer row or revives a deleted one. */
+function stmtUpsert(c: Ctx, table: SheetTabName, row: Row): D1PreparedStatementLike {
+  const spec = TABLES[table];
+  const v = spec.values(row);
+  const cols = ["spreadsheet_id", ...Object.keys(v), "synced_at", "source_rev"];
+  const keys = [recordKey(spec.pk.map((k) => v[k])), ...(spec.scopes?.(v) ?? [])];
+  const conflict = ["spreadsheet_id", ...spec.pk];
+  const sets = cols.filter((k) => !conflict.includes(k)).map((k) => `${k} = excluded.${k}`);
+  return c.db
     .prepare(
-      `INSERT INTO students (spreadsheet_id, student_id, firstname, lastname, course_id, section, order_num, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (spreadsheet_id, student_id, course_id, section) DO UPDATE SET
-         firstname = excluded.firstname,
-         lastname = excluded.lastname,
-         order_num = excluded.order_num,
-         synced_at = excluded.synced_at`
+      `INSERT INTO ${table} (${cols.join(", ")})
+       SELECT ${cols.map(() => "?").join(", ")}
+       WHERE NOT EXISTS (
+         SELECT 1 FROM tombstones WHERE spreadsheet_id = ? AND table_name = ?
+           AND record_key IN (${keys.map(() => "?").join(", ")}) AND deleted_rev > ?
+       )
+       ON CONFLICT (${conflict.join(", ")}) DO UPDATE SET ${sets.join(", ")}
+       WHERE excluded.source_rev >= ${table}.source_rev`
     )
-    .bind(
-      spreadsheetId,
-      reqStr(r, "student_id"),
-      optStr(r, "firstname"),
-      optStr(r, "lastname"),
-      reqStr(r, "course_id"),
-      reqStr(r, "section"),
-      optInt(r, "order_num", 0),
-      syncedAt
-    );
+    .bind(c.spreadsheetId, ...Object.values(v), c.now, c.rev, c.spreadsheetId, table, ...keys, c.rev);
 }
 
-function stmtUpsertSession(
-  db: D1DatabaseLike,
-  spreadsheetId: string,
-  r: Record<string, unknown>,
-  syncedAt: string
-): D1PreparedStatementLike {
-  return db
+const TOMBSTONE_CONFLICT = `ON CONFLICT (spreadsheet_id, table_name, record_key) DO UPDATE SET
+  deleted_rev = MAX(tombstones.deleted_rev, excluded.deleted_rev), deleted_at = excluded.deleted_at`;
+
+function stmtTombstone(c: Ctx, table: SheetTabName, key: string): D1PreparedStatementLike {
+  return c.db
     .prepare(
-      `INSERT INTO sessions (
-         spreadsheet_id, session_id, course_id, section, period, date, otp,
-         lat, lng, radius_m, late_after_min, otp_expire_min,
-         opened_at, closed_at, week_number, week_label, is_past_session,
-         period_count, period_end, check_in_mode, linked_session_id, part_number,
-         late_enabled, start_time, end_time, gps_enabled, otp_enabled, synced_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (spreadsheet_id, session_id) DO UPDATE SET
-         course_id = excluded.course_id,
-         section = excluded.section,
-         period = excluded.period,
-         date = excluded.date,
-         otp = excluded.otp,
-         lat = excluded.lat,
-         lng = excluded.lng,
-         radius_m = excluded.radius_m,
-         late_after_min = excluded.late_after_min,
-         otp_expire_min = excluded.otp_expire_min,
-         opened_at = excluded.opened_at,
-         closed_at = excluded.closed_at,
-         week_number = excluded.week_number,
-         week_label = excluded.week_label,
-         is_past_session = excluded.is_past_session,
-         period_count = excluded.period_count,
-         period_end = excluded.period_end,
-         check_in_mode = excluded.check_in_mode,
-         linked_session_id = excluded.linked_session_id,
-         part_number = excluded.part_number,
-         late_enabled = excluded.late_enabled,
-         start_time = excluded.start_time,
-         end_time = excluded.end_time,
-         gps_enabled = excluded.gps_enabled,
-         otp_enabled = excluded.otp_enabled,
-         synced_at = excluded.synced_at`
+      `INSERT INTO tombstones (spreadsheet_id, table_name, record_key, deleted_rev, deleted_at)
+       VALUES (?, ?, ?, ?, ?) ${TOMBSTONE_CONFLICT}`
     )
-    .bind(
-      spreadsheetId,
-      reqStr(r, "session_id"),
-      reqStr(r, "course_id"),
-      reqStr(r, "section"),
-      optStr(r, "period"),
-      optStr(r, "date"),
-      optStr(r, "otp"),
-      optNum(r, "lat", 0),
-      optNum(r, "lng", 0),
-      optInt(r, "radius_m", 0),
-      optInt(r, "late_after_min", 0),
-      optInt(r, "otp_expire_min", 0),
-      optStr(r, "opened_at"),
-      optStr(r, "closed_at"),
-      optNullableInt(r, "week_number"),
-      optStr(r, "week_label"),
-      optBoolInt(r, "is_past_session", false),
-      optInt(r, "period_count", 1),
-      optNullableInt(r, "period_end"),
-      optStr(r, "check_in_mode"),
-      optStr(r, "linked_session_id"),
-      optNullableInt(r, "part_number"),
-      optBoolInt(r, "late_enabled", true),
-      optStr(r, "start_time"),
-      optStr(r, "end_time"),
-      normalizeGpsCell(r),
-      optBoolInt(r, "otp_enabled", true),
-      syncedAt
-    );
+    .bind(c.spreadsheetId, table, key, c.rev, c.now);
 }
 
-function stmtUpsertAttendance(
-  db: D1DatabaseLike,
-  spreadsheetId: string,
-  r: Record<string, unknown>,
-  syncedAt: string
-): D1PreparedStatementLike {
-  return db
-    .prepare(
-      `INSERT INTO attendance (
-         spreadsheet_id, attendance_id, session_id, course_id, student_id, firstname, lastname,
-         status, gps_pass, distance_m, checked_at, overridden, overridden_at,
-         device_fingerprint, edited_at, edited_from, edited_to, edit_note, is_manual_entry,
-         flagged, flagged_at, action_taken, action_taken_at,
-         device_fingerprint_gpu, ip_address, lat, lng, synced_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (spreadsheet_id, attendance_id) DO UPDATE SET
-         session_id = excluded.session_id,
-         course_id = excluded.course_id,
-         student_id = excluded.student_id,
-         firstname = excluded.firstname,
-         lastname = excluded.lastname,
-         status = excluded.status,
-         gps_pass = excluded.gps_pass,
-         distance_m = excluded.distance_m,
-         checked_at = excluded.checked_at,
-         overridden = excluded.overridden,
-         overridden_at = excluded.overridden_at,
-         device_fingerprint = excluded.device_fingerprint,
-         edited_at = excluded.edited_at,
-         edited_from = excluded.edited_from,
-         edited_to = excluded.edited_to,
-         edit_note = excluded.edit_note,
-         is_manual_entry = excluded.is_manual_entry,
-         flagged = excluded.flagged,
-         flagged_at = excluded.flagged_at,
-         action_taken = excluded.action_taken,
-         action_taken_at = excluded.action_taken_at,
-         device_fingerprint_gpu = excluded.device_fingerprint_gpu,
-         ip_address = excluded.ip_address,
-         lat = excluded.lat,
-         lng = excluded.lng,
-         synced_at = excluded.synced_at`
-    )
-    .bind(
-      spreadsheetId,
-      reqStr(r, "attendance_id"),
-      reqStr(r, "session_id"),
-      reqStr(r, "course_id"),
-      reqStr(r, "student_id"),
-      optStr(r, "firstname"),
-      optStr(r, "lastname"),
-      optStr(r, "status", "absent"),
-      optBoolInt(r, "gps_pass", false),
-      optNum(r, "distance_m", 0),
-      optStr(r, "checked_at"),
-      optBoolInt(r, "overridden", false),
-      optStr(r, "overridden_at"),
-      optStr(r, "device_fingerprint"),
-      optStr(r, "edited_at"),
-      optStr(r, "edited_from"),
-      optStr(r, "edited_to"),
-      optStr(r, "edit_note"),
-      optBoolInt(r, "is_manual_entry", false),
-      optBoolInt(r, "flagged", false),
-      optStr(r, "flagged_at"),
-      optStr(r, "action_taken"),
-      optStr(r, "action_taken_at"),
-      optStr(r, "device_fingerprint_gpu"),
-      optStr(r, "ip_address"),
-      optNullableNum(r, "lat"),
-      optNullableNum(r, "lng"),
-      syncedAt
-    );
+/**
+ * Tombstones every matching row not newer than this mutation, then deletes them.
+ * `where` is a constant SQL fragment from this file; values are bound.
+ */
+function stmtsDeleteWhere(
+  c: Ctx,
+  table: SheetTabName,
+  where: string,
+  binds: unknown[]
+): D1PreparedStatementLike[] {
+  const keyExpr = TABLES[table].pk.join(" || char(31) || ");
+  const cond = `spreadsheet_id = ? AND ${where} AND source_rev <= ?`;
+  const condBinds = [c.spreadsheetId, ...binds, c.rev];
+  return [
+    c.db
+      .prepare(
+        `INSERT INTO tombstones (spreadsheet_id, table_name, record_key, deleted_rev, deleted_at)
+         SELECT spreadsheet_id, '${table}', ${keyExpr}, ?, ? FROM ${table} WHERE ${cond}
+         ${TOMBSTONE_CONFLICT}`
+      )
+      .bind(c.rev, c.now, ...condBinds),
+    c.db.prepare(`DELETE FROM ${table} WHERE ${cond}`).bind(...condBinds),
+  ];
 }
 
-function stmtUpsertSemesterConfig(
-  db: D1DatabaseLike,
-  spreadsheetId: string,
-  r: Record<string, unknown>,
-  syncedAt: string
-): D1PreparedStatementLike {
-  const schedRaw = r.teaching_schedule;
-  const teachingSchedule =
-    typeof schedRaw === "string"
-      ? schedRaw
-      : JSON.stringify(Array.isArray(schedRaw) ? schedRaw : []);
-  const gpsModeRaw = optStr(r, "gps_mode", "enforce").toLowerCase();
-  const gpsMode =
-    gpsModeRaw === "off" || gpsModeRaw === "record" || gpsModeRaw === "enforce"
-      ? gpsModeRaw
-      : "enforce";
-
-  return db
-    .prepare(
-      `INSERT INTO semester_config (
-         spreadsheet_id, course_id, section, semester_start, total_weeks, teaching_schedule,
-         default_gps_radius, default_otp_min, default_late_min, attendance_threshold,
-         created_at, updated_at, auto_open_enabled, default_lat, default_lng,
-         auto_open_lead_min, otp_enabled, gps_mode, late_enabled, synced_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (spreadsheet_id, course_id, section) DO UPDATE SET
-         semester_start = excluded.semester_start,
-         total_weeks = excluded.total_weeks,
-         teaching_schedule = excluded.teaching_schedule,
-         default_gps_radius = excluded.default_gps_radius,
-         default_otp_min = excluded.default_otp_min,
-         default_late_min = excluded.default_late_min,
-         attendance_threshold = excluded.attendance_threshold,
-         created_at = excluded.created_at,
-         updated_at = excluded.updated_at,
-         auto_open_enabled = excluded.auto_open_enabled,
-         default_lat = excluded.default_lat,
-         default_lng = excluded.default_lng,
-         auto_open_lead_min = excluded.auto_open_lead_min,
-         otp_enabled = excluded.otp_enabled,
-         gps_mode = excluded.gps_mode,
-         late_enabled = excluded.late_enabled,
-         synced_at = excluded.synced_at`
-    )
-    .bind(
-      spreadsheetId,
-      reqStr(r, "course_id"),
-      reqStr(r, "section"),
-      optStr(r, "semester_start"),
-      optInt(r, "total_weeks", 15),
-      teachingSchedule,
-      optInt(r, "default_gps_radius", 200),
-      optInt(r, "default_otp_min", 15),
-      optInt(r, "default_late_min", 15),
-      optInt(r, "attendance_threshold", 80),
-      optStr(r, "created_at"),
-      optStr(r, "updated_at"),
-      optBoolInt(r, "auto_open_enabled", false),
-      optNullableNum(r, "default_lat"),
-      optNullableNum(r, "default_lng"),
-      optInt(r, "auto_open_lead_min", 0),
-      optBoolInt(r, "otp_enabled", true),
-      gpsMode,
-      optBoolInt(r, "late_enabled", true),
-      syncedAt
-    );
+/** Delete one row by primary key; the tombstone is written even if D1 never had it. */
+function stmtsDeleteByKey(
+  c: Ctx,
+  table: SheetTabName,
+  keyValues: unknown[]
+): D1PreparedStatementLike[] {
+  const where = TABLES[table].pk.map((k) => `${k} = ?`).join(" AND ");
+  return [
+    stmtTombstone(c, table, recordKey(keyValues)),
+    c.db
+      .prepare(`DELETE FROM ${table} WHERE spreadsheet_id = ? AND ${where} AND source_rev <= ?`)
+      .bind(c.spreadsheetId, ...keyValues, c.rev),
+  ];
 }
 
-function stmtUpsertBlackout(
-  db: D1DatabaseLike,
-  spreadsheetId: string,
-  r: Record<string, unknown>,
-  syncedAt: string
-): D1PreparedStatementLike {
-  return db
+/**
+ * Partial update of one row. Zero rows changed is fine when the row is newer or
+ * was deleted later; when the row simply isn't there yet (its insert is still in
+ * the retry queue) answer 409 so this update is retried after it.
+ */
+async function updateRow(
+  c: Ctx,
+  table: SheetTabName,
+  set: Row,
+  keyValues: unknown[]
+): Promise<void> {
+  const spec = TABLES[table];
+  const cols = { ...set, synced_at: c.now, source_rev: c.rev };
+  const where = spec.pk.map((k) => `${k} = ?`).join(" AND ");
+  const update = c.db
     .prepare(
-      `INSERT INTO academic_calendar (spreadsheet_id, id, start_date, end_date, label, created_at, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (spreadsheet_id, id) DO UPDATE SET
-         start_date = excluded.start_date,
-         end_date = excluded.end_date,
-         label = excluded.label,
-         created_at = excluded.created_at,
-         synced_at = excluded.synced_at`
+      `UPDATE ${table} SET ${Object.keys(cols).map((k) => `${k} = ?`).join(", ")}
+       WHERE spreadsheet_id = ? AND ${where} AND source_rev <= ?`
     )
-    .bind(
-      spreadsheetId,
-      reqStr(r, "id"),
-      reqStr(r, "start_date"),
-      reqStr(r, "end_date"),
-      optStr(r, "label"),
-      optStr(r, "created_at"),
-      syncedAt
-    );
-}
+    .bind(...Object.values(cols), c.spreadsheetId, ...keyValues, c.rev);
 
-function stmtUpsertAuditLog(
-  db: D1DatabaseLike,
-  spreadsheetId: string,
-  r: Record<string, unknown>,
-  syncedAt: string
-): D1PreparedStatementLike {
-  const cf =
-    typeof r.changed_from === "string"
-      ? r.changed_from
-      : JSON.stringify(r.changed_from ?? {});
-  const ct =
-    typeof r.changed_to === "string"
-      ? r.changed_to
-      : JSON.stringify(r.changed_to ?? {});
-  return db
+  // A rename leaves the old key behind: tombstone it in the same transaction.
+  const renamed = spec.pk.some((k, i) => k in set && set[k] !== keyValues[i]);
+  const stmts = renamed
+    ? [
+        c.db
+          .prepare(
+            `INSERT INTO tombstones (spreadsheet_id, table_name, record_key, deleted_rev, deleted_at)
+             SELECT spreadsheet_id, '${table}', ?, ?, ? FROM ${table}
+             WHERE spreadsheet_id = ? AND ${where} AND source_rev <= ?
+             ${TOMBSTONE_CONFLICT}`
+          )
+          .bind(recordKey(keyValues), c.rev, c.now, c.spreadsheetId, ...keyValues, c.rev),
+        update,
+      ]
+    : [update];
+  const results = await c.db.batch(stmts);
+  if ((results[results.length - 1]?.meta?.changes ?? 0) > 0) return;
+
+  const existing = await c.db
+    .prepare(`SELECT source_rev FROM ${table} WHERE spreadsheet_id = ? AND ${where}`)
+    .bind(c.spreadsheetId, ...keyValues)
+    .first();
+  if (existing) return;
+  const gone = await c.db
     .prepare(
-      `INSERT INTO audit_log (
-         spreadsheet_id, log_id, timestamp, action, entity_type, entity_id,
-         changed_from, changed_to, note, actor, synced_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (spreadsheet_id, log_id) DO UPDATE SET
-         timestamp = excluded.timestamp,
-         action = excluded.action,
-         entity_type = excluded.entity_type,
-         entity_id = excluded.entity_id,
-         changed_from = excluded.changed_from,
-         changed_to = excluded.changed_to,
-         note = excluded.note,
-         actor = excluded.actor,
-         synced_at = excluded.synced_at`
+      `SELECT deleted_rev FROM tombstones
+       WHERE spreadsheet_id = ? AND table_name = ? AND record_key = ? AND deleted_rev > ?`
     )
-    .bind(
-      spreadsheetId,
-      reqStr(r, "log_id"),
-      reqStr(r, "timestamp"),
-      reqStr(r, "action"),
-      reqStr(r, "entity_type"),
-      optStr(r, "entity_id"),
-      cf,
-      ct,
-      optStr(r, "note"),
-      optStr(r, "actor"),
-      syncedAt
-    );
+    .bind(c.spreadsheetId, table, recordKey(keyValues), c.rev)
+    .first();
+  if (!gone) throw new OpValidationError("row_missing", 409);
 }
 
 // ─── Main Whitelisted Operation Dispatcher ───────────────────────────────────
@@ -536,7 +500,7 @@ export async function executeOp(
            ON CONFLICT (spreadsheet_id) DO UPDATE SET
              teacher_email = excluded.teacher_email,
              display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE teachers.display_name END,
-             backfill_status = CASE WHEN excluded.backfill_status != '' THEN excluded.backfill_status ELSE teachers.backfill_status END,
+             backfill_status = CASE WHEN ? != '' THEN ? ELSE teachers.backfill_status END,
              last_backfill_at = CASE WHEN excluded.last_backfill_at != '' THEN excluded.last_backfill_at ELSE teachers.last_backfill_at END,
              last_synced_at = excluded.last_synced_at`
         )
@@ -546,7 +510,9 @@ export async function executeOp(
           displayName,
           backfillStatus || "pending",
           lastBackfillAt,
-          syncedAt
+          syncedAt,
+          backfillStatus,
+          backfillStatus
         )
         .run();
       return { ok: true, op };
@@ -565,205 +531,154 @@ export async function executeOp(
     }
 
     case "upsertCourse": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const course = asObj(p.course, "course");
-      await stmtUpsertCourse(db, spreadsheetId, course, syncedAt).run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await stmtUpsert(c, "courses", asObj(p.course, "course")).run();
       return { ok: true, op };
     }
 
     case "updateCourseById": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const oldCourseId = reqStr(p, "oldCourseId");
       const oldSection = reqStr(p, "oldSection");
-      const updated = asObj(p.course, "course");
-      await db
-        .prepare(
-          `UPDATE courses
-           SET course_id = ?, title = ?, section = ?, semester = ?, year = ?, lecturer = ?, synced_at = ?
-           WHERE spreadsheet_id = ? AND course_id = ? AND section = ?`
-        )
-        .bind(
-          reqStr(updated, "course_id"),
-          optStr(updated, "title"),
-          reqStr(updated, "section"),
-          optStr(updated, "semester"),
-          optStr(updated, "year"),
-          optStr(updated, "lecturer"),
-          syncedAt,
-          spreadsheetId,
-          oldCourseId,
-          oldSection
-        )
-        .run();
+      const updated = TABLES.courses.values(asObj(p.course, "course"));
+      await updateRow(c, "courses", updated, [oldCourseId, oldSection]);
       return { ok: true, op };
     }
 
     case "deleteCourseById": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const courseId = reqStr(p, "courseId");
       const section = reqStr(p, "section");
-      await db.batch([
-        db
-          .prepare(`DELETE FROM attendance WHERE spreadsheet_id = ? AND course_id = ?`)
-          .bind(spreadsheetId, courseId),
-        db
-          .prepare(`DELETE FROM sessions WHERE spreadsheet_id = ? AND course_id = ? AND section = ?`)
-          .bind(spreadsheetId, courseId, section),
-        db
-          .prepare(`DELETE FROM students WHERE spreadsheet_id = ? AND course_id = ? AND section = ?`)
-          .bind(spreadsheetId, courseId, section),
-        db
-          .prepare(`DELETE FROM courses WHERE spreadsheet_id = ? AND course_id = ? AND section = ?`)
-          .bind(spreadsheetId, courseId, section),
-        db
-          .prepare(`DELETE FROM semester_config WHERE spreadsheet_id = ? AND course_id = ? AND section = ?`)
-          .bind(spreadsheetId, courseId, section),
-      ]);
+      // Only the parts the Sheet confirmed deleting are mirrored.
+      const parts = p.parts === undefined ? null : asObj(p.parts, "parts");
+      const has = (k: string) => !parts || parts[k] === true;
+      const cs = scopeKey("cs", courseId, section);
+      const stmts: D1PreparedStatementLike[] = [];
+      if (has("attendance")) {
+        stmts.push(
+          stmtTombstone(c, "attendance", scopeKey("course", courseId)),
+          ...stmtsDeleteWhere(c, "attendance", "course_id = ?", [courseId])
+        );
+      }
+      for (const table of ["sessions", "students"] as const) {
+        if (!has(table)) continue;
+        stmts.push(
+          stmtTombstone(c, table, cs),
+          ...stmtsDeleteWhere(c, table, "course_id = ? AND section = ?", [courseId, section])
+        );
+      }
+      if (has("courses")) stmts.push(...stmtsDeleteByKey(c, "courses", [courseId, section]));
+      if (has("semesterConfig")) {
+        stmts.push(...stmtsDeleteByKey(c, "semester_config", [courseId, section]));
+      }
+      if (stmts.length > 0) await db.batch(stmts);
       return { ok: true, op };
     }
 
     case "upsertStudents": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const courseId = reqStr(p, "courseId");
       const section = reqStr(p, "section");
-      if (!Array.isArray(p.students)) {
-        throw new OpValidationError("students must be an array");
-      }
-      const stmts: D1PreparedStatementLike[] = [
-        db
-          .prepare(
-            `DELETE FROM students WHERE spreadsheet_id = ? AND course_id = ? AND section = ?`
-          )
-          .bind(spreadsheetId, courseId, section),
-      ];
-      for (const item of p.students) {
-        const stu = asObj(item, "student");
-        stmts.push(
-          stmtUpsertStudent(
-            db,
-            spreadsheetId,
-            { ...stu, course_id: courseId, section },
-            syncedAt
-          )
-        );
-      }
-      await runBatched(db, stmts);
-      return { ok: true, op, count: p.students.length };
+      const students = reqRows(p.students, "students");
+      // One batch = one transaction: the roster is replaced entirely or not at all.
+      await db.batch([
+        stmtTombstone(c, "students", scopeKey("cs", courseId, section)),
+        ...stmtsDeleteWhere(c, "students", "course_id = ? AND section = ?", [courseId, section]),
+        ...students.map((item) =>
+          stmtUpsert(c, "students", { ...asObj(item, "student"), course_id: courseId, section })
+        ),
+      ]);
+      return { ok: true, op, count: students.length };
     }
 
     case "addStudent": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const student = asObj(p.student, "student");
-      await stmtUpsertStudent(db, spreadsheetId, student, syncedAt).run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await stmtUpsert(c, "students", asObj(p.student, "student")).run();
       return { ok: true, op };
     }
 
     case "updateStudentById": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const courseId = reqStr(p, "courseId");
       const section = reqStr(p, "section");
       const oldStudentId = reqStr(p, "oldStudentId");
       const student = asObj(p.student, "student");
-      await db
-        .prepare(
-          `UPDATE students
-           SET student_id = ?, firstname = ?, lastname = ?, synced_at = ?
-           WHERE spreadsheet_id = ? AND student_id = ? AND course_id = ? AND section = ?`
-        )
-        .bind(
-          reqStr(student, "student_id"),
-          optStr(student, "firstname"),
-          optStr(student, "lastname"),
-          syncedAt,
-          spreadsheetId,
-          oldStudentId,
-          courseId,
-          section
-        )
-        .run();
+      await updateRow(
+        c,
+        "students",
+        {
+          student_id: reqStr(student, "student_id"),
+          firstname: optStr(student, "firstname"),
+          lastname: optStr(student, "lastname"),
+        },
+        [oldStudentId, courseId, section]
+      );
       return { ok: true, op };
     }
 
     case "deleteStudentById": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const courseId = reqStr(p, "courseId");
       const section = reqStr(p, "section");
       const studentId = reqStr(p, "studentId");
-      const stmts: D1PreparedStatementLike[] = [
-        db
-          .prepare(
-            `DELETE FROM students WHERE spreadsheet_id = ? AND student_id = ? AND course_id = ? AND section = ?`
-          )
-          .bind(spreadsheetId, studentId, courseId, section),
-      ];
-      if (Array.isArray(p.resequenced)) {
-        for (const item of p.resequenced) {
-          const entry = asObj(item, "resequenced_item");
-          stmts.push(
-            db
-              .prepare(
-                `UPDATE students SET order_num = ?, synced_at = ?
-                 WHERE spreadsheet_id = ? AND student_id = ? AND course_id = ? AND section = ?`
-              )
-              .bind(
-                optInt(entry, "order_num", 0),
-                syncedAt,
-                spreadsheetId,
-                reqStr(entry, "student_id"),
-                courseId,
-                section
-              )
-          );
-        }
+      const stmts = stmtsDeleteByKey(c, "students", [studentId, courseId, section]);
+      for (const item of p.resequenced === undefined ? [] : reqRows(p.resequenced, "resequenced")) {
+        const entry = asObj(item, "resequenced_item");
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE students SET order_num = ?, synced_at = ?, source_rev = ?
+               WHERE spreadsheet_id = ? AND student_id = ? AND course_id = ? AND section = ?
+                 AND source_rev <= ?`
+            )
+            .bind(
+              optInt(entry, "order_num", 0),
+              c.now,
+              c.rev,
+              c.spreadsheetId,
+              reqStr(entry, "student_id"),
+              courseId,
+              section,
+              c.rev
+            )
+        );
       }
-      await runBatched(db, stmts);
+      await db.batch(stmts);
       return { ok: true, op };
     }
 
     case "deleteAttendanceForStudent": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const studentId = reqStr(p, "studentId");
       const courseId = reqStr(p, "courseId");
-      await db
-        .prepare(
-          `DELETE FROM attendance WHERE spreadsheet_id = ? AND student_id = ? AND course_id = ?`
-        )
-        .bind(spreadsheetId, studentId, courseId)
-        .run();
+      await db.batch([
+        stmtTombstone(c, "attendance", scopeKey("student", studentId, courseId)),
+        ...stmtsDeleteWhere(c, "attendance", "student_id = ? AND course_id = ?", [studentId, courseId]),
+      ]);
       return { ok: true, op };
     }
 
     case "createSession": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const session = asObj(p.session, "session");
-      await stmtUpsertSession(db, spreadsheetId, session, syncedAt).run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await stmtUpsert(c, "sessions", asObj(p.session, "session")).run();
       return { ok: true, op };
     }
 
     case "closeSessionInSheet": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const sessionId = reqStr(p, "sessionId");
-      const closedAt = optStr(p, "closedAt");
-      await db
-        .prepare(
-          `UPDATE sessions SET closed_at = ?, synced_at = ? WHERE spreadsheet_id = ? AND session_id = ?`
-        )
-        .bind(closedAt, syncedAt, spreadsheetId, sessionId)
-        .run();
+      await updateRow(c, "sessions", { closed_at: optStr(p, "closedAt") }, [sessionId]);
       return { ok: true, op };
     }
 
     case "updateSessionById": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const sessionId = reqStr(p, "sessionId");
       const updates = asObj(p.updates, "updates");
 
-      const sets: string[] = [];
-      const binds: unknown[] = [];
-
+      const set: Row = {};
       const addSet = (col: string, val: unknown) => {
-        sets.push(`${col} = ?`);
-        binds.push(val);
+        set[col] = val;
       };
 
       if (updates.period !== undefined) addSet("period", optStr(updates, "period"));
@@ -793,128 +708,106 @@ export async function executeOp(
       }
       if (updates.otp_enabled !== undefined) addSet("otp_enabled", optBoolInt(updates, "otp_enabled", true));
 
-      if (sets.length === 0) return { ok: true, op, noop: true };
-      addSet("synced_at", syncedAt);
-      binds.push(spreadsheetId, sessionId);
-
-      await db
-        .prepare(
-          `UPDATE sessions SET ${sets.join(", ")} WHERE spreadsheet_id = ? AND session_id = ?`
-        )
-        .bind(...binds)
-        .run();
+      if (Object.keys(set).length === 0) return { ok: true, op, noop: true };
+      await updateRow(c, "sessions", set, [sessionId]);
       return { ok: true, op };
     }
 
     case "deleteSessionById": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const sessionId = reqStr(p, "sessionId");
       await db.batch([
-        db
-          .prepare(`DELETE FROM attendance WHERE spreadsheet_id = ? AND session_id = ?`)
-          .bind(spreadsheetId, sessionId),
-        db
-          .prepare(`DELETE FROM sessions WHERE spreadsheet_id = ? AND session_id = ?`)
-          .bind(spreadsheetId, sessionId),
+        stmtTombstone(c, "attendance", scopeKey("session", sessionId)),
+        ...stmtsDeleteWhere(c, "attendance", "session_id = ?", [sessionId]),
+        ...stmtsDeleteByKey(c, "sessions", [sessionId]),
       ]);
       return { ok: true, op };
     }
 
     case "bulkDisableGpsForSessions": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const now = reqStr(p, "now");
       const editNote = optStr(p, "editNote", "ปิด GPS check — สอนออนไลน์");
-      if (!Array.isArray(p.sessionIds) || p.sessionIds.length === 0) {
-        return { ok: true, op, count: 0 };
-      }
+      const ids = p.sessionIds === undefined ? [] : reqRows(p.sessionIds, "sessionIds");
       const stmts: D1PreparedStatementLike[] = [];
-      for (const rawId of p.sessionIds) {
+      for (const rawId of ids) {
         if (typeof rawId !== "string" || !rawId.trim()) continue;
         stmts.push(
           db
             .prepare(
-              `UPDATE sessions SET gps_enabled = 'FALSE', synced_at = ?
-               WHERE spreadsheet_id = ? AND session_id = ?`
+              `UPDATE sessions SET gps_enabled = 'FALSE', synced_at = ?, source_rev = ?
+               WHERE spreadsheet_id = ? AND session_id = ? AND source_rev <= ?`
             )
-            .bind(syncedAt, spreadsheetId, rawId)
-        );
-        stmts.push(
+            .bind(c.now, c.rev, c.spreadsheetId, rawId, c.rev),
           db
             .prepare(
               `UPDATE attendance
                SET status = 'present', overridden = 1, overridden_at = ?, edit_note = ?,
-                   action_taken = 'approve', action_taken_at = ?, synced_at = ?
-               WHERE spreadsheet_id = ? AND session_id = ? AND status = 'gps_fail'`
+                   action_taken = 'approve', action_taken_at = ?, synced_at = ?, source_rev = ?
+               WHERE spreadsheet_id = ? AND session_id = ? AND status = 'gps_fail'
+                 AND source_rev <= ?`
             )
-            .bind(now, editNote, now, syncedAt, spreadsheetId, rawId)
+            .bind(now, editNote, now, c.now, c.rev, c.spreadsheetId, rawId, c.rev)
         );
       }
-      await runBatched(db, stmts);
-      return { ok: true, op, count: p.sessionIds.length };
+      if (stmts.length > 0) await db.batch(stmts);
+      return { ok: true, op, count: ids.length };
     }
 
     case "addAttendance": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const record = asObj(p.record, "record");
-      await stmtUpsertAttendance(db, spreadsheetId, record, syncedAt).run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await stmtUpsert(c, "attendance", asObj(p.record, "record")).run();
       return { ok: true, op };
     }
 
     case "overrideAttendanceRecord": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const attendanceId = reqStr(p, "attendanceId");
       const overriddenAt = reqStr(p, "overriddenAt");
-      const currentStatus = optStr(p, "currentStatus", "gps_fail");
-      await db
-        .prepare(
-          `UPDATE attendance
-           SET status = 'present', overridden = 1, overridden_at = ?,
-               edited_at = ?, edited_from = ?, edited_to = 'present', synced_at = ?
-           WHERE spreadsheet_id = ? AND attendance_id = ?`
-        )
-        .bind(overriddenAt, overriddenAt, currentStatus, syncedAt, spreadsheetId, attendanceId)
-        .run();
+      await updateRow(
+        c,
+        "attendance",
+        {
+          status: "present",
+          overridden: 1,
+          overridden_at: overriddenAt,
+          edited_at: overriddenAt,
+          edited_from: optStr(p, "currentStatus", "gps_fail"),
+          edited_to: "present",
+        },
+        [attendanceId]
+      );
       return { ok: true, op };
     }
 
     case "editAttendanceRecord": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const attendanceId = reqStr(p, "attendanceId");
       const newStatus = reqStr(p, "newStatus");
-      const oldStatus = optStr(p, "oldStatus", "absent");
-      const editedAt = reqStr(p, "editedAt");
-      const editNote = optStr(p, "editNote");
-      await db
-        .prepare(
-          `UPDATE attendance
-           SET status = ?, overridden = 0, edited_at = ?, edited_from = ?,
-               edited_to = ?, edit_note = ?, synced_at = ?
-           WHERE spreadsheet_id = ? AND attendance_id = ?`
-        )
-        .bind(
-          newStatus,
-          editedAt,
-          oldStatus,
-          newStatus,
-          editNote,
-          syncedAt,
-          spreadsheetId,
-          attendanceId
-        )
-        .run();
+      await updateRow(
+        c,
+        "attendance",
+        {
+          status: newStatus,
+          overridden: 0,
+          edited_at: reqStr(p, "editedAt"),
+          edited_from: optStr(p, "oldStatus", "absent"),
+          edited_to: newStatus,
+          edit_note: optStr(p, "editNote"),
+        },
+        [attendanceId]
+      );
       return { ok: true, op };
     }
 
     case "updateAttendanceFields": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const attendanceId = reqStr(p, "attendanceId");
       const fields = asObj(p.fields, "fields");
 
-      const sets: string[] = [];
-      const binds: unknown[] = [];
+      const set: Row = {};
       const addSet = (col: string, val: unknown) => {
-        sets.push(`${col} = ?`);
-        binds.push(val);
+        set[col] = val;
       };
 
       if (fields.status !== undefined) addSet("status", optStr(fields, "status"));
@@ -926,127 +819,75 @@ export async function executeOp(
       if (fields.action_taken_at !== undefined) addSet("action_taken_at", optStr(fields, "action_taken_at"));
       if (fields.edit_note !== undefined) addSet("edit_note", optStr(fields, "edit_note"));
 
-      if (sets.length === 0) return { ok: true, op, noop: true };
-      addSet("synced_at", syncedAt);
-      binds.push(spreadsheetId, attendanceId);
-
-      await db
-        .prepare(
-          `UPDATE attendance SET ${sets.join(", ")} WHERE spreadsheet_id = ? AND attendance_id = ?`
-        )
-        .bind(...binds)
-        .run();
+      if (Object.keys(set).length === 0) return { ok: true, op, noop: true };
+      await updateRow(c, "attendance", set, [attendanceId]);
       return { ok: true, op };
     }
 
     case "markAbsentStudents": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      if (!Array.isArray(p.records)) {
-        throw new OpValidationError("records must be an array");
-      }
-      const stmts = p.records.map((rec) =>
-        stmtUpsertAttendance(db, spreadsheetId, asObj(rec, "record"), syncedAt)
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      const stmts = reqRows(p.records, "records").map((rec) =>
+        stmtUpsert(c, "attendance", asObj(rec, "record"))
       );
-      await runBatched(db, stmts);
+      if (stmts.length > 0) await db.batch(stmts);
       return { ok: true, op, count: stmts.length };
     }
 
     case "deleteAttendanceById": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const attendanceId = reqStr(p, "attendanceId");
-      await db
-        .prepare(`DELETE FROM attendance WHERE spreadsheet_id = ? AND attendance_id = ?`)
-        .bind(spreadsheetId, attendanceId)
-        .run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await db.batch(stmtsDeleteByKey(c, "attendance", [reqStr(p, "attendanceId")]));
       return { ok: true, op };
     }
 
     case "deleteAutoAbsentForSession": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const sessionId = reqStr(p, "sessionId");
-      await db
-        .prepare(
-          `DELETE FROM attendance
-           WHERE spreadsheet_id = ? AND session_id = ?
-             AND status = 'absent' AND is_manual_entry = 0 AND overridden = 0`
-        )
-        .bind(spreadsheetId, sessionId)
-        .run();
+      await db.batch([
+        stmtTombstone(c, "attendance", scopeKey("autoabsent", sessionId)),
+        ...stmtsDeleteWhere(
+          c,
+          "attendance",
+          "session_id = ? AND status = 'absent' AND is_manual_entry = 0 AND overridden = 0",
+          [sessionId]
+        ),
+      ]);
       return { ok: true, op };
     }
 
     case "upsertSemesterConfig": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const config = asObj(p.config, "config");
-      await stmtUpsertSemesterConfig(db, spreadsheetId, config, syncedAt).run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await stmtUpsert(c, "semester_config", asObj(p.config, "config")).run();
       return { ok: true, op };
     }
 
     case "addAcademicBlackout": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const blackout = asObj(p.blackout, "blackout");
-      await stmtUpsertBlackout(db, spreadsheetId, blackout, syncedAt).run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await stmtUpsert(c, "academic_calendar", asObj(p.blackout, "blackout")).run();
       return { ok: true, op };
     }
 
     case "deleteAcademicBlackout": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const id = reqStr(p, "id");
-      await db
-        .prepare(`DELETE FROM academic_calendar WHERE spreadsheet_id = ? AND id = ?`)
-        .bind(spreadsheetId, id)
-        .run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await db.batch(stmtsDeleteByKey(c, "academic_calendar", [reqStr(p, "id")]));
       return { ok: true, op };
     }
 
     case "appendAuditLog": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const entry = asObj(p.entry, "entry");
-      await stmtUpsertAuditLog(db, spreadsheetId, entry, syncedAt).run();
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      await stmtUpsert(c, "audit_log", asObj(p.entry, "entry")).run();
       return { ok: true, op };
     }
 
     case "backfillChunk": {
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
       const tab = reqStr(p, "tab", 64);
       if (!TAB_SET.has(tab)) {
         throw new OpValidationError(`invalid_tab: ${tab}`);
       }
-      if (!Array.isArray(p.rows)) {
-        throw new OpValidationError("rows must be an array");
-      }
-      if (p.rows.length > MAX_BACKFILL_CHUNK) {
-        throw new OpValidationError(`rows exceeds chunk limit (${MAX_BACKFILL_CHUNK})`);
-      }
-
-      const stmts: D1PreparedStatementLike[] = [];
-      for (const item of p.rows) {
-        const row = asObj(item, "row");
-        switch (tab as SheetTabName) {
-          case "courses":
-            stmts.push(stmtUpsertCourse(db, spreadsheetId, row, syncedAt));
-            break;
-          case "students":
-            stmts.push(stmtUpsertStudent(db, spreadsheetId, row, syncedAt));
-            break;
-          case "sessions":
-            stmts.push(stmtUpsertSession(db, spreadsheetId, row, syncedAt));
-            break;
-          case "attendance":
-            stmts.push(stmtUpsertAttendance(db, spreadsheetId, row, syncedAt));
-            break;
-          case "semester_config":
-            stmts.push(stmtUpsertSemesterConfig(db, spreadsheetId, row, syncedAt));
-            break;
-          case "academic_calendar":
-            stmts.push(stmtUpsertBlackout(db, spreadsheetId, row, syncedAt));
-            break;
-          case "audit_log":
-            stmts.push(stmtUpsertAuditLog(db, spreadsheetId, row, syncedAt));
-            break;
-        }
-      }
-      await runBatched(db, stmts);
+      const stmts = reqRows(p.rows, "rows").map((item) =>
+        stmtUpsert(c, tab as SheetTabName, asObj(item, "row"))
+      );
+      if (stmts.length > 0) await db.batch(stmts);
       return { ok: true, op, tab, upserted: stmts.length };
     }
 
@@ -1087,45 +928,31 @@ export async function executeOp(
     }
 
     case "recordOutboxEvent": {
-      const eventId = reqStr(p, "eventId", 120);
-      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
-      const tabName = optStr(p, "tabName", "unknown");
-      const opName = reqStr(p, "opName", 80);
-      const entityKey = optStr(p, "entityKey");
-      const payloadJson =
-        typeof p.payloadJson === "string"
-          ? p.payloadJson
-          : JSON.stringify(p.payloadJson ?? {});
-      const retryCount = optInt(p, "retryCount", 0);
-      const status = optStr(p, "status", "pending");
-      const lastError = optStr(p, "lastError");
-      const createdAt = optStr(p, "createdAt", syncedAt);
-      const updatedAt = optStr(p, "updatedAt", syncedAt);
-
+      // Metadata only — the row payload (names, GPS, IP) is never stored here.
       await db
         .prepare(
           `INSERT INTO sync_outbox (
-             event_id, spreadsheet_id, tab_name, op_name, entity_key,
-             payload_json, retry_count, status, last_error, created_at, updated_at
+             event_id, spreadsheet_id, table_name, op, record_key,
+             source_rev, error_code, retry_count, status, created_at, updated_at
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (event_id) DO UPDATE SET
              retry_count = excluded.retry_count,
              status = excluded.status,
-             last_error = excluded.last_error,
+             error_code = excluded.error_code,
              updated_at = excluded.updated_at`
         )
         .bind(
-          eventId,
-          spreadsheetId,
-          tabName,
-          opName,
-          entityKey,
-          payloadJson,
-          retryCount,
-          status,
-          lastError,
-          createdAt,
-          updatedAt
+          reqStr(p, "eventId", 120),
+          reqStr(p, "spreadsheetId", 200),
+          optStr(p, "tableName", "unknown").slice(0, 64),
+          reqStr(p, "opName", 80),
+          optStr(p, "recordKey").slice(0, 500),
+          optInt(p, "sourceRev", 0),
+          optStr(p, "errorCode").replace(/[^A-Za-z0-9_]/g, "_").slice(0, 64),
+          optInt(p, "retryCount", 0),
+          optStr(p, "status", "pending").slice(0, 32),
+          optStr(p, "createdAt", syncedAt),
+          optStr(p, "updatedAt", syncedAt)
         )
         .run();
       return { ok: true, op };
@@ -1140,6 +967,36 @@ export async function executeOp(
       const rows = await selectAllRowsForTab(db, spreadsheetId, tab as SheetTabName);
       const { rowCount, checksum } = await computeTabChecksum(tab as SheetTabName, rows);
       return { ok: true, op, tab, rowCount, checksum };
+    }
+
+    case "listKeys": {
+      const spreadsheetId = reqStr(p, "spreadsheetId", 200);
+      const tab = reqStr(p, "tab", 64);
+      if (!TAB_SET.has(tab)) {
+        throw new OpValidationError(`invalid_tab: ${tab}`);
+      }
+      const rows = await selectAllRowsForTab(db, spreadsheetId, tab as SheetTabName);
+      const keys = rows.map((r) => ({
+        key: canonicalTupleForRow(tab as SheetTabName, r).key,
+        rev: Number(r.source_rev ?? 0),
+      }));
+      return { ok: true, op, tab, keys };
+    }
+
+    case "reconcileDelete": {
+      const c: Ctx = { db, spreadsheetId: reqStr(p, "spreadsheetId", 200), rev: reqRev(p), now: syncedAt };
+      const tab = reqStr(p, "tab", 64);
+      if (!TAB_SET.has(tab)) {
+        throw new OpValidationError(`invalid_tab: ${tab}`);
+      }
+      const width = TABLES[tab as SheetTabName].pk.length;
+      const stmts = reqRows(p.keys, "keys").flatMap((key) => {
+        const parts = typeof key === "string" ? key.split("\u0000") : [];
+        if (parts.length !== width) throw new OpValidationError("invalid_key");
+        return stmtsDeleteByKey(c, tab as SheetTabName, parts);
+      });
+      if (stmts.length > 0) await db.batch(stmts);
+      return { ok: true, op, tab };
     }
 
     case "batchOps": {
@@ -1248,9 +1105,14 @@ export async function handleAdminSummary(
         )
         .all();
 
-  const outboxStatsRes = await db
-    .prepare(`SELECT status, COUNT(*) as count FROM sync_outbox GROUP BY status`)
-    .all();
+  const outboxStatsRes = spreadsheetId
+    ? await db
+        .prepare(
+          `SELECT status, COUNT(*) as count FROM sync_outbox WHERE spreadsheet_id = ? GROUP BY status`
+        )
+        .bind(spreadsheetId)
+        .all()
+    : await db.prepare(`SELECT status, COUNT(*) as count FROM sync_outbox GROUP BY status`).all();
 
   const countFor = async (queryAll: string, queryBySheet: string): Promise<number> => {
     const row = spreadsheetId

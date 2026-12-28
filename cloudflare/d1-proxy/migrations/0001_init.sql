@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Cloudflare D1 Schema (Migration 0001_init.sql)
--- 7 Sheet-mapped tables (exact 1:1 columns with lib/sheets.ts) + 3 meta tables
+-- 7 Sheet-mapped tables (exact 1:1 columns with lib/sheets.ts) + 5 meta tables
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -33,22 +33,46 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 
 -- ----------------------------------------------------------------------------
--- META 3: sync_outbox (audit log of retried / resolved / dead_letter events)
+-- META 3: sync_outbox (retried / resolved / dead_letter events — metadata only,
+-- never the row payload: no names, GPS or IP addresses)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sync_outbox (
   event_id         TEXT PRIMARY KEY,
   spreadsheet_id   TEXT NOT NULL,
-  tab_name         TEXT NOT NULL,
-  op_name          TEXT NOT NULL,
-  entity_key       TEXT NOT NULL DEFAULT '',
-  payload_json     TEXT NOT NULL,
+  table_name       TEXT NOT NULL,
+  op               TEXT NOT NULL,
+  record_key       TEXT NOT NULL DEFAULT '',
+  source_rev       INTEGER NOT NULL DEFAULT 0,
+  error_code       TEXT NOT NULL DEFAULT '',
   retry_count      INTEGER NOT NULL DEFAULT 0,
   status           TEXT NOT NULL DEFAULT 'pending',
-  last_error       TEXT NOT NULL DEFAULT '',
   created_at       TEXT NOT NULL,
   updated_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_status ON sync_outbox (status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_sheet ON sync_outbox (spreadsheet_id, status);
+
+-- ----------------------------------------------------------------------------
+-- META 4: tombstones (deleted rows / deleted scopes, so an older replay can't
+-- bring them back)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS tombstones (
+  spreadsheet_id   TEXT NOT NULL,
+  table_name       TEXT NOT NULL,
+  record_key       TEXT NOT NULL,
+  deleted_rev      INTEGER NOT NULL,
+  deleted_at       TEXT NOT NULL,
+  PRIMARY KEY (spreadsheet_id, table_name, record_key)
+);
+
+-- ----------------------------------------------------------------------------
+-- META 5: seen_nonces (HMAC replay protection)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS seen_nonces (
+  nonce            TEXT PRIMARY KEY,
+  expires_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_seen_nonces_expires ON seen_nonces (expires_at);
 
 -- ----------------------------------------------------------------------------
 -- TAB 1: courses (lib/sheets.ts — A:F = 6 columns)
@@ -62,6 +86,7 @@ CREATE TABLE IF NOT EXISTS courses (
   year           TEXT NOT NULL DEFAULT '',
   lecturer       TEXT NOT NULL DEFAULT '',
   synced_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source_rev     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (spreadsheet_id, course_id, section)
 );
 
@@ -77,6 +102,7 @@ CREATE TABLE IF NOT EXISTS students (
   section        TEXT NOT NULL,
   order_num      INTEGER NOT NULL DEFAULT 0,
   synced_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source_rev     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (spreadsheet_id, student_id, course_id, section)
 );
 CREATE INDEX IF NOT EXISTS idx_students_course ON students (spreadsheet_id, course_id, section, order_num);
@@ -114,6 +140,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   gps_enabled       TEXT NOT NULL DEFAULT 'TRUE',
   otp_enabled       INTEGER NOT NULL DEFAULT 1,
   synced_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source_rev     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (spreadsheet_id, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_course_date ON sessions (spreadsheet_id, course_id, section, date);
@@ -150,6 +177,7 @@ CREATE TABLE IF NOT EXISTS attendance (
   lat                    REAL,
   lng                    REAL,
   synced_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source_rev     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (spreadsheet_id, attendance_id)
 );
 CREATE INDEX IF NOT EXISTS idx_attendance_session_student ON attendance (spreadsheet_id, session_id, student_id);
@@ -180,6 +208,7 @@ CREATE TABLE IF NOT EXISTS semester_config (
   gps_mode             TEXT NOT NULL DEFAULT 'enforce',
   late_enabled         INTEGER NOT NULL DEFAULT 1,
   synced_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source_rev     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (spreadsheet_id, course_id, section)
 );
 
@@ -194,6 +223,7 @@ CREATE TABLE IF NOT EXISTS academic_calendar (
   label          TEXT NOT NULL DEFAULT '',
   created_at     TEXT NOT NULL DEFAULT '',
   synced_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source_rev     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (spreadsheet_id, id)
 );
 
@@ -212,6 +242,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
   note           TEXT NOT NULL DEFAULT '',
   actor          TEXT NOT NULL DEFAULT '',
   synced_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  source_rev     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (spreadsheet_id, log_id)
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log (spreadsheet_id, timestamp DESC);

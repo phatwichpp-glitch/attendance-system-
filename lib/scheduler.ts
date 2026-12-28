@@ -37,6 +37,7 @@ import { Course, Session, SemesterConfig, AcademicBlackout, TeachingDay } from "
 import { isThaiPublicHoliday as isPublicHoliday } from "@/lib/thai-holidays";
 import { safeD1Mirror } from "@/lib/d1-mirror";
 import { ensureTeacherBackfillOnce } from "@/lib/d1-backfill";
+import { isD1Enabled } from "@/lib/d1-client";
 
 // Blackout ranges are admin-wide (academic_calendar sheet, not per-course), so
 // this is a plain string-range check against ISO "YYYY-MM-DD" dates — safe to
@@ -121,12 +122,55 @@ async function runTick(): Promise<void> {
     lastRegistryWasEmpty = isEmpty;
   }
 
+  const d1Targets: D1Target[] = [];
   for (const email of emails) {
     try {
-      await processAdmin(email);
+      await processAdmin(email, d1Targets);
     } catch (e) {
       console.error(`[scheduler] admin ${email} failed`, e);
       // one admin's failure must not block the rest
+    }
+  }
+
+  // D1 bookkeeping runs only after every admin's classes are opened/closed.
+  await syncD1Teachers(d1Targets);
+}
+
+interface D1Target {
+  email: string;
+  accessToken: string;
+  spreadsheetId: string;
+}
+
+const D1_SYNC_BUDGET_MS = 10_000;
+
+// Best-effort teacher registry sync + opt-in one-time backfill (0 clicks for
+// teachers). No-ops when D1_DUAL_WRITE_ENABLED !== "true"; never throws.
+async function syncD1Teachers(targets: D1Target[]): Promise<void> {
+  if (!isD1Enabled()) return;
+  const deadline = Date.now() + D1_SYNC_BUDGET_MS;
+  for (const { email, accessToken, spreadsheetId } of targets) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        (async () => {
+          await safeD1Mirror(
+            "upsertTeacher",
+            { spreadsheetId, teacherEmail: email },
+            { spreadsheetId, tabName: "teachers", entityKey: spreadsheetId }
+          );
+          await ensureTeacherBackfillOnce(accessToken, spreadsheetId, email);
+        })(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, remaining);
+        }),
+      ]);
+    } catch (e) {
+      console.error(`[scheduler] d1 teacher sync failed for ${maskEmail(email)}`, e);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
@@ -134,7 +178,7 @@ async function runTick(): Promise<void> {
 // Logs name an admin without spelling out their address.
 const maskEmail = (email: string) => email.replace(/^(.).*?(@.*)$/, "$1***$2");
 
-async function processAdmin(email: string): Promise<void> {
+async function processAdmin(email: string, d1Targets: D1Target[]): Promise<void> {
   const who = maskEmail(email);
   const health = await getAdminTokenHealth(email);
   if (health.status === "invalid") {
@@ -180,19 +224,7 @@ async function processAdmin(email: string): Promise<void> {
   }
 
   const spreadsheetId = await initializeSpreadsheet(accessToken);
-  // Best-effort D1 teacher registry sync + opt-in one-time backfill (0 clicks for teachers).
-  // Both are complete no-ops when D1_DUAL_WRITE_ENABLED !== "true" (and backfill also
-  // requires D1_AUTO_BACKFILL_ENABLED === "true"). Never blocks auto-open/auto-close.
-  try {
-    await safeD1Mirror(
-      "upsertTeacher",
-      { spreadsheetId, teacherEmail: email },
-      { spreadsheetId, tabName: "teachers", entityKey: email }
-    );
-    await ensureTeacherBackfillOnce(accessToken, spreadsheetId, email);
-  } catch (e) {
-    console.error(`[scheduler] d1 teacher sync failed for ${who}`, e);
-  }
+  d1Targets.push({ email, accessToken, spreadsheetId });
   const [courses, allSessions, blackouts] = await Promise.all([
     getCourses(accessToken, spreadsheetId),
     getAllSessions(accessToken, spreadsheetId),
