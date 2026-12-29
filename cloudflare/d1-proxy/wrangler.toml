@@ -31,5 +31,5 @@ enabled = true
 [[env.staging.d1_databases]]
 binding = "DB"
 database_name = "attendance-backup-db-staging"
-database_id = "00000000-0000-0000-0000-000000000001"
+database_id = "e0e8c036-b008-419a-8c96-4b3c243b3ff7"
 migrations_dir = "migrations"
