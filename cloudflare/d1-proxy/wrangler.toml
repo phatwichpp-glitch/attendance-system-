@@ -16,7 +16,7 @@ enabled = true
 [[d1_databases]]
 binding = "DB"
 database_name = "attendance-backup-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "4a7e0261-1a15-4579-aaf7-c11adf7849e6"
 migrations_dir = "migrations"
 
 [env.staging]
