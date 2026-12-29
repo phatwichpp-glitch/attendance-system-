@@ -18,6 +18,8 @@ import { getRedis } from "@/lib/redis";
 import { getD1TimeoutMs, isD1Enabled, sendD1Op } from "@/lib/d1-client";
 import { sendEmail } from "@/lib/email-notify";
 
+// Exported unprefixed/production key names (kept for reference and tests).
+// All runtime Redis operations resolve keys dynamically via `d1Key(...)`.
 export const D1_RETRY_KEY = "attendance:d1:retry";
 export const D1_DEADLETTER_KEY = "attendance:d1:deadletter";
 export const D1_RETRY_TTL_S = 7 * 24 * 60 * 60; // 7 days
@@ -31,6 +33,24 @@ export const D1_DROPPED_KEY = "attendance:d1:dropped";
 export const D1_REV_KEY_PREFIX = "attendance:d1:rev:";
 export const D1_STALE_INFLIGHT_MS = 120_000;
 export const D1_MAX_EVENT_AGE_MS = D1_RETRY_TTL_S * 1000;
+const D1_KEY_BASE = "attendance:d1:";
+const D1_REDIS_PREFIX_RE = /^[a-zA-Z0-9_:-]{1,32}$/;
+
+/**
+ * Resolves a D1 Redis key dynamically from `process.env.D1_REDIS_PREFIX`.
+ * Empty/unset keeps production keys (`attendance:d1:<suffix>`).
+ * Non-empty values must match `/^[a-zA-Z0-9_:-]{1,32}$/` (e.g. `preview:`),
+ * otherwise throws fail-closed so misconfigured envs can never touch prod keys.
+ */
+export function d1Key(suffix: string): string {
+  const prefix = process.env.D1_REDIS_PREFIX ?? "";
+  if (prefix !== "" && !D1_REDIS_PREFIX_RE.test(prefix)) {
+    throw new Error(
+      `[d1-mirror] Invalid D1_REDIS_PREFIX: must be empty or match ${D1_REDIS_PREFIX_RE.source}`
+    );
+  }
+  return `${D1_KEY_BASE}${prefix}${suffix}`;
+}
 const MIN_CALL_BUDGET_MS = 500;
 /** No new D1 request with less than this left. */
 const MIN_OP_BUDGET_MS = 300;
@@ -153,23 +173,23 @@ function redisStore(redis: NonNullable<ReturnType<typeof getRedis>>): QueueStore
     redis.eval(script, keys, args.map(String));
   return {
     async push(key, value, cap, ttlS) {
-      await run(PUSH_SCRIPT, [key, D1_DROPPED_KEY], [value, cap, ttlS]);
+      await run(PUSH_SCRIPT, [key, d1Key("dropped")], [value, cap, ttlS]);
     },
     async claim(claimId) {
       const v = await run(
         CLAIM_SCRIPT,
-        [D1_RETRY_KEY, D1_INFLIGHT_KEY, D1_LEASE_KEY],
+        [d1Key("retry"), d1Key("inflight:v2"), d1Key("lease")],
         [claimId, Date.now(), D1_RETRY_TTL_S]
       );
       return v ? asRaw(v) : null;
     },
     async ack(claimId) {
-      await run(ACK_SCRIPT, [D1_INFLIGHT_KEY, D1_LEASE_KEY], [claimId]);
+      await run(ACK_SCRIPT, [d1Key("inflight:v2"), d1Key("lease")], [claimId]);
     },
     async move(claimId, key, value, cap, ttlS) {
       const moved = await run(
         MOVE_SCRIPT,
-        [D1_INFLIGHT_KEY, D1_LEASE_KEY, key, D1_DROPPED_KEY],
+        [d1Key("inflight:v2"), d1Key("lease"), key, d1Key("dropped")],
         [claimId, value, cap, ttlS]
       );
       return Number(moved) === 1;
@@ -178,13 +198,13 @@ function redisStore(redis: NonNullable<ReturnType<typeof getRedis>>): QueueStore
       return Number(
         await run(
           REQUEUE_SCRIPT,
-          [D1_INFLIGHT_KEY, D1_LEASE_KEY, D1_RETRY_KEY],
+          [d1Key("inflight:v2"), d1Key("lease"), d1Key("retry")],
           [Date.now(), maxAgeMs, D1_RETRY_TTL_S]
         )
       );
     },
     async dropped() {
-      return Number((await redis.get(D1_DROPPED_KEY)) ?? 0);
+      return Number((await redis.get(d1Key("dropped"))) ?? 0);
     },
   };
 }
@@ -209,7 +229,7 @@ const memoryStore: QueueStore = {
     memPush(key, value, cap);
   },
   async claim(claimId) {
-    const raw = memList(D1_RETRY_KEY).pop();
+    const raw = memList(d1Key("retry")).pop();
     if (raw === undefined) return null;
     memInflight.set(claimId, { raw, claimedAt: Date.now() });
     return raw;
@@ -226,7 +246,7 @@ const memoryStore: QueueStore = {
     let n = 0;
     for (const [id, { raw, claimedAt }] of memInflight) {
       if (Date.now() - claimedAt < maxAgeMs) continue;
-      memList(D1_RETRY_KEY).push(raw);
+      memList(d1Key("retry")).push(raw);
       memInflight.delete(id);
       n++;
     }
@@ -244,9 +264,9 @@ const store = (): QueueStore => {
 
 export function getMemoryD1Queues(): { retry: string[]; inflight: string[]; deadLetter: string[] } {
   return {
-    retry: memList(D1_RETRY_KEY),
+    retry: memList(d1Key("retry")),
     inflight: [...memInflight.values()].map((c) => c.raw),
-    deadLetter: memList(D1_DEADLETTER_KEY),
+    deadLetter: memList(d1Key("deadletter")),
   };
 }
 
@@ -278,7 +298,7 @@ export async function nextSourceRev(spreadsheetId: string): Promise<number> {
     const redis = getRedis();
     if (redis) {
       return Number(
-        await redis.eval(REV_SCRIPT, [`${D1_REV_KEY_PREFIX}${spreadsheetId}`], [String(floor)])
+        await redis.eval(REV_SCRIPT, [d1Key(`rev:${spreadsheetId}`)], [String(floor)])
       );
     }
   } catch (err) {
@@ -303,7 +323,7 @@ async function executeMirror(event: D1RetryEvent): Promise<void> {
       `[d1-mirror] op=${event.op} failed (${failedEvent.lastError}) — queuing for retry`
     );
     try {
-      await store().push(D1_RETRY_KEY, JSON.stringify(failedEvent), D1_RETRY_CAP, D1_RETRY_TTL_S);
+      await store().push(d1Key("retry"), JSON.stringify(failedEvent), D1_RETRY_CAP, D1_RETRY_TTL_S);
     } catch (queueErr) {
       // Error name only: Upstash messages echo the command, i.e. the payload.
       enqueueFailures++;
@@ -335,6 +355,16 @@ export async function safeD1Mirror(
   meta: D1MirrorMeta
 ): Promise<void> {
   if (!isD1Enabled()) return;
+
+  // Fail closed on invalid D1_REDIS_PREFIX so misconfigured preview/staging
+  // environments never write to production Redis keys (fail-open for Sheets).
+  try {
+    d1Key("retry");
+  } catch (err) {
+    enqueueFailures++;
+    console.error("[d1-mirror] invalid D1_REDIS_PREFIX — skipping mirror (fail-closed)", err);
+    return;
+  }
 
   // Assigned before anything is deferred, so revisions follow Sheet write order.
   const sourceRev = meta.sourceRev ?? (await nextSourceRev(meta.spreadsheetId));
@@ -479,6 +509,8 @@ export async function flushD1RetryQueue(
 
   const { maxItems = 10, budgetMs = 12_000 } = options;
   if (budgetMs < MIN_CALL_BUDGET_MS) return { ...stats, skipped: true };
+  // Validate D1_REDIS_PREFIX fail-closed before touching Redis.
+  d1Key("retry");
   await drainRetryQueue(stats, maxItems, Date.now() + budgetMs);
   return stats;
 }
@@ -554,7 +586,7 @@ async function drainRetryQueue(
     }
 
     if (
-      !(await moveClaim(claimId, D1_DEADLETTER_KEY, updated, D1_DEADLETTER_CAP, D1_DEADLETTER_TTL_S))
+      !(await moveClaim(claimId, d1Key("deadletter"), updated, D1_DEADLETTER_CAP, D1_DEADLETTER_TTL_S))
     ) {
       continue; // still inflight — retried later
     }
@@ -567,7 +599,7 @@ async function drainRetryQueue(
 
   // Requeue after the loop so we don't spin on the same items.
   for (const { claimId, item } of toRequeue) {
-    if (await moveClaim(claimId, D1_RETRY_KEY, item, D1_RETRY_CAP, D1_RETRY_TTL_S)) {
+    if (await moveClaim(claimId, d1Key("retry"), item, D1_RETRY_CAP, D1_RETRY_TTL_S)) {
       stats.requeued++;
     }
   }

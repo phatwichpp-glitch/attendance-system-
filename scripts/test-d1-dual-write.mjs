@@ -994,6 +994,7 @@ function fresh() {
   process.env.D1_DUAL_WRITE_ENABLED = "true";
   process.env.D1_AUTO_BACKFILL_ENABLED = "false";
   process.env.D1_TIMEOUT_MS = "2000";
+  delete process.env.D1_REDIS_PREFIX;
 }
 
 const att = (id, extra = {}) => ({
@@ -1760,6 +1761,217 @@ await test("R3-m1: a manual attendance_id (<session>_<student_id>) is hashed; a 
       assert.match(key, /^stu_[0-9a-f]{12}$/);
       assert.ok(!JSON.stringify(globalThis.__d1TestEmails).includes("660000009"));
     }
+  }
+});
+
+// ── D1_REDIS_PREFIX namespace isolation ──
+console.log("\n=== D1_REDIS_PREFIX: Preview / Staging Key Isolation ===");
+
+function allFakeRedisKeys() {
+  return [
+    ...new Set([
+      ...fakeRedisState.lists.keys(),
+      ...fakeRedisState.hashes.keys(),
+      ...fakeRedisState.kv.keys(),
+      ...fakeRedisState.ttls.keys(),
+    ]),
+  ];
+}
+
+await test('D1_REDIS_PREFIX="preview:" writes all D1 keys strictly under attendance:d1:preview:* (0 prod keys)', async () => {
+  fresh();
+  process.env.D1_REDIS_PREFIX = "preview:";
+  const prodForbidden = new Set([
+    "attendance:d1:retry",
+    "attendance:d1:inflight:v2",
+    "attendance:d1:deadletter",
+    "attendance:d1:dropped",
+    "attendance:d1:lease",
+    `attendance:d1:rev:${SHEET_ID}`,
+    `attendance:d1:needs-backfill:${SHEET_ID}`,
+    `attendance:d1:backfilled:${SHEET_ID}`,
+    `attendance:d1:backfill-lock:${SHEET_ID}`,
+  ]);
+  const assertIsolated = (label) => {
+    const keys = allFakeRedisKeys();
+    assert.ok(keys.length > 0, `[${label}] expected at least one preview key`);
+    for (const k of keys) {
+      assert.ok(k.startsWith("attendance:d1:preview:"), `[${label}] leaked non-preview key: ${k}`);
+      assert.ok(!prodForbidden.has(k), `[${label}] touched production key: ${k}`);
+    }
+  };
+
+  try {
+    // 1) rev counter
+    const rev1 = await d1MirrorMod.nextSourceRev(SHEET_ID);
+    const rev2 = await d1MirrorMod.nextSourceRev(SHEET_ID);
+    assert.ok(rev2 > rev1);
+    assert.ok(fakeRedisState.kv.has(`attendance:d1:preview:rev:${SHEET_ID}`));
+    assertIsolated("rev");
+
+    // 2) enqueue + dropped counter when capped
+    fakeRedisState.lists.set(
+      "attendance:d1:preview:retry",
+      Array.from({ length: d1MirrorMod.D1_RETRY_CAP }, (_, i) => queued(i))
+    );
+    chaosState.forceStatus = 500;
+    await d1MirrorMod.safeD1Mirror(
+      "addAttendance",
+      { spreadsheetId: SHEET_ID, record: att("prev-cap") },
+      { spreadsheetId: SHEET_ID, tabName: "attendance", entityKey: "prev-cap" }
+    );
+    assert.equal(list("attendance:d1:preview:retry").length, d1MirrorMod.D1_RETRY_CAP);
+    assert.equal(fakeRedisState.kv.get("attendance:d1:preview:dropped"), 1);
+    assertIsolated("enqueue+dropped");
+
+    // 3) claim + lease + inflight + ack
+    fakeRedisState.reset();
+    chaosState.forceStatus = 500;
+    await d1MirrorMod.safeD1Mirror(
+      "addAttendance",
+      { spreadsheetId: SHEET_ID, record: att("prev-1") },
+      { spreadsheetId: SHEET_ID, tabName: "attendance", entityKey: "prev-1" }
+    );
+    assert.equal(list("attendance:d1:preview:retry").length, 1);
+    const claim = await d1MirrorMod.claimRetryItem();
+    assert.ok(claim?.claimId);
+    assert.equal(fakeRedisState.hashes.get("attendance:d1:preview:inflight:v2")?.size, 1);
+    assert.equal(fakeRedisState.hashes.get("attendance:d1:preview:lease")?.size, 1);
+    assertIsolated("claim+lease");
+
+    await d1MirrorMod.ackRetryItem(claim.claimId);
+    assert.equal(fakeRedisState.hashes.get("attendance:d1:preview:inflight:v2")?.size, 0);
+    assert.equal(fakeRedisState.hashes.get("attendance:d1:preview:lease")?.size, 0);
+    assertIsolated("ack");
+
+    // 4) requeueStaleInflight
+    fakeRedisState.hashes.set("attendance:d1:preview:inflight:v2", new Map([["stale-1", queued(10)]]));
+    fakeRedisState.hashes.set("attendance:d1:preview:lease", new Map([["stale-1", Date.now() - 121_000]]));
+    assert.equal(await d1MirrorMod.requeueStaleInflight(), 1);
+    assert.equal(list("attendance:d1:preview:retry").length, 1);
+    assertIsolated("requeueStaleInflight");
+
+    // 5) flush -> requeue, then deadletter
+    const flushRequeue = await d1MirrorMod.flushD1RetryQueue({ maxItems: 5 });
+    assert.equal(flushRequeue.requeued, 1);
+    assert.equal(list("attendance:d1:preview:retry").length, 1);
+    assertIsolated("flush-requeue");
+
+    fakeRedisState.lists.set("attendance:d1:preview:retry", [queued(11, { retryCount: 4 })]);
+    const flushDead = await d1MirrorMod.flushD1RetryQueue({ maxItems: 5 });
+    assert.equal(flushDead.deadLettered, 1);
+    assert.equal(list("attendance:d1:preview:deadletter").length, 1);
+    assertIsolated("deadletter");
+
+    // 6) backfill keys (needs-backfill, backfill-lock, backfilled)
+    chaosState.forceStatus = 0;
+    process.env.D1_AUTO_BACKFILL_ENABLED = "true";
+    await d1BackfillMod.requestBackfill(SHEET_ID);
+    assert.ok(fakeRedisState.kv.has(`attendance:d1:preview:needs-backfill:${SHEET_ID}`));
+    const bf = await d1BackfillMod.ensureTeacherBackfillOnce(TOKEN, SHEET_ID, "preview@lpru.ac.th");
+    assert.equal(bf.ran, true);
+    assert.equal(bf.ok, true);
+    assert.equal(fakeRedisState.kv.has(`attendance:d1:preview:needs-backfill:${SHEET_ID}`), false);
+    assert.ok(fakeRedisState.kv.has(`attendance:d1:preview:backfilled:${SHEET_ID}`));
+    assert.ok(fakeRedisState.kv.has(`attendance:d1:preview:backfill-lock:${SHEET_ID}`));
+    assertIsolated("backfill");
+  } finally {
+    delete process.env.D1_REDIS_PREFIX;
+    process.env.D1_AUTO_BACKFILL_ENABLED = "false";
+  }
+});
+
+await test('D1_REDIS_PREFIX="bad*prefix " (and other invalid values) fail closed with 0 prod Redis writes', async () => {
+  const invalidPrefixes = [
+    "bad*prefix ",
+    "bad?prefix",
+    "bad[0]",
+    "bad]prefix",
+    "preview:\n",
+    "   ",
+    "a".repeat(33),
+  ];
+  try {
+    for (const bad of invalidPrefixes) {
+      process.env.D1_REDIS_PREFIX = bad;
+      assert.throws(() => d1MirrorMod.d1Key("retry"), /Invalid D1_REDIS_PREFIX/, JSON.stringify(bad));
+    }
+
+    fresh();
+    process.env.D1_REDIS_PREFIX = "bad*prefix ";
+    process.env.D1_AUTO_BACKFILL_ENABLED = "true";
+    chaosState.forceStatus = 500;
+
+    // Direct entry points throw / fail closed with 0 Redis & 0 D1 writes
+    await assert.rejects(d1MirrorMod.flushD1RetryQueue(), /Invalid D1_REDIS_PREFIX/);
+    await assert.rejects(d1BackfillMod.requestBackfill(SHEET_ID), /Invalid D1_REDIS_PREFIX/);
+
+    // Fail-open app paths never crash Sheets, yet touch 0 Redis keys
+    const beforeLost = d1MirrorMod.getD1EnqueueFailures();
+    await d1MirrorMod.safeD1Mirror(
+      "addAttendance",
+      { spreadsheetId: SHEET_ID, record: att("bad-pref") },
+      { spreadsheetId: SHEET_ID, tabName: "attendance", entityKey: "bad-pref" }
+    );
+    assert.equal(d1MirrorMod.getD1EnqueueFailures(), beforeLost + 1);
+    await d1MirrorMod.nextSourceRev(SHEET_ID);
+    assert.equal(await d1MirrorMod.claimRetryItem(), null);
+    assert.equal(await d1MirrorMod.requeueStaleInflight(), 0);
+    const bf = await d1BackfillMod.ensureTeacherBackfillOnce(TOKEN, SHEET_ID, "t@x.th");
+    assert.equal(bf.ran, false);
+    assert.equal(bf.reason, "error");
+
+    assert.equal(allFakeRedisKeys().length, 0, `Expected 0 Redis keys, got: ${allFakeRedisKeys().join(", ")}`);
+    assert.equal(fakeRedisState.calls.eval, 0);
+    assert.equal(fakeRedisState.calls.set, 0);
+    assert.equal(fakeRedisState.calls.get, 0);
+    assert.equal(chaosState.requestCount, 0);
+
+    // When D1 is disabled, invalid D1_REDIS_PREFIX does NOT throw on gated paths
+    process.env.D1_DUAL_WRITE_ENABLED = "false";
+    assert.equal((await d1MirrorMod.flushD1RetryQueue()).skipped, true);
+    assert.equal(await d1MirrorMod.requeueStaleInflight(), 0);
+    await d1MirrorMod.safeD1Mirror(
+      "addAttendance",
+      { spreadsheetId: SHEET_ID, record: att("bad-off") },
+      { spreadsheetId: SHEET_ID, tabName: "attendance" }
+    );
+    assert.equal((await d1BackfillMod.ensureTeacherBackfillOnce(TOKEN, SHEET_ID, "t@x.th")).reason, "disabled");
+  } finally {
+    delete process.env.D1_REDIS_PREFIX;
+    process.env.D1_DUAL_WRITE_ENABLED = "true";
+    process.env.D1_AUTO_BACKFILL_ENABLED = "false";
+  }
+});
+
+await test('D1_REDIS_PREFIX="" (and unset) preserves exact production key names 100%', async () => {
+  try {
+    for (const val of ["", undefined]) {
+      fresh();
+      if (val === undefined) delete process.env.D1_REDIS_PREFIX;
+      else process.env.D1_REDIS_PREFIX = val;
+
+      assert.equal(d1MirrorMod.d1Key("retry"), "attendance:d1:retry");
+      assert.equal(d1MirrorMod.d1Key("inflight:v2"), "attendance:d1:inflight:v2");
+      assert.equal(d1MirrorMod.d1Key("deadletter"), "attendance:d1:deadletter");
+      assert.equal(d1MirrorMod.d1Key("dropped"), "attendance:d1:dropped");
+      assert.equal(d1MirrorMod.d1Key("lease"), "attendance:d1:lease");
+      assert.equal(d1MirrorMod.d1Key(`rev:${SHEET_ID}`), `attendance:d1:rev:${SHEET_ID}`);
+      assert.equal(d1MirrorMod.d1Key(`needs-backfill:${SHEET_ID}`), `attendance:d1:needs-backfill:${SHEET_ID}`);
+      assert.equal(d1MirrorMod.d1Key(`backfilled:${SHEET_ID}`), `attendance:d1:backfilled:${SHEET_ID}`);
+      assert.equal(d1MirrorMod.d1Key(`backfill-lock:${SHEET_ID}`), `attendance:d1:backfill-lock:${SHEET_ID}`);
+
+      chaosState.forceStatus = 500;
+      await d1MirrorMod.safeD1Mirror(
+        "addAttendance",
+        { spreadsheetId: SHEET_ID, record: att("prod-default") },
+        { spreadsheetId: SHEET_ID, tabName: "attendance", entityKey: "prod-default" }
+      );
+      assert.ok(fakeRedisState.kv.has(`attendance:d1:rev:${SHEET_ID}`));
+      assert.equal(list("attendance:d1:retry").length, 1);
+    }
+  } finally {
+    delete process.env.D1_REDIS_PREFIX;
   }
 });
 

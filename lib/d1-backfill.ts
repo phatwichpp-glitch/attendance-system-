@@ -12,7 +12,7 @@
 import { getSheetsClient } from "@/lib/sheets";
 import { getRedis } from "@/lib/redis";
 import { isD1Enabled, sendD1Op } from "@/lib/d1-client";
-import { nextSourceRev } from "@/lib/d1-mirror";
+import { d1Key, nextSourceRev } from "@/lib/d1-mirror";
 import {
   SHEET_TABS,
   SheetTabName,
@@ -316,15 +316,18 @@ async function verifyTabsAgainstD1(
 }
 
 // In-process guard for single-process hosts when Redis is not configured
+// Keyed by resolved d1Key(...) so changing D1_REDIS_PREFIX isolates state cleanly.
 const backfilledInProcess = new Set<string>();
 const requestedInProcess = new Set<string>();
-const needsBackfillKey = (id: string) => `attendance:d1:needs-backfill:${id}`;
+const needsBackfillKey = (id: string) => d1Key(`needs-backfill:${id}`);
 
 /** Asks the next scheduler tick to backfill again (e.g. after a duplicate-file merge). */
 export async function requestBackfill(spreadsheetId: string): Promise<void> {
-  requestedInProcess.add(spreadsheetId);
-  backfilledInProcess.delete(spreadsheetId);
-  await getRedis()?.set(needsBackfillKey(spreadsheetId), "1", { ex: BACKFILL_DONE_TTL_S });
+  const needsKey = needsBackfillKey(spreadsheetId);
+  const doneKey = d1Key(`backfilled:${spreadsheetId}`);
+  requestedInProcess.add(needsKey);
+  backfilledInProcess.delete(doneKey);
+  await getRedis()?.set(needsKey, "1", { ex: BACKFILL_DONE_TTL_S });
 }
 
 /**
@@ -342,20 +345,22 @@ export async function ensureTeacherBackfillOnce(
   }
 
   const redis = getRedis();
-  const doneKey = `attendance:d1:backfilled:${spreadsheetId}`;
-  const lockKey = `attendance:d1:backfill-lock:${spreadsheetId}`;
 
   try {
+    const needsKey = needsBackfillKey(spreadsheetId);
+    const doneKey = d1Key(`backfilled:${spreadsheetId}`);
+    const lockKey = d1Key(`backfill-lock:${spreadsheetId}`);
+
     const requested =
-      requestedInProcess.has(spreadsheetId) ||
-      Boolean(await redis?.get(needsBackfillKey(spreadsheetId)));
+      requestedInProcess.has(needsKey) ||
+      Boolean(await redis?.get(needsKey));
 
     if (!requested) {
-      if (backfilledInProcess.has(spreadsheetId)) {
+      if (backfilledInProcess.has(doneKey)) {
         return { ran: false, reason: "already_verified_local" };
       }
       if (redis && (await redis.get(doneKey))) {
-        backfilledInProcess.add(spreadsheetId);
+        backfilledInProcess.add(doneKey);
         return { ran: false, reason: "already_verified_redis" };
       }
 
@@ -364,7 +369,7 @@ export async function ensureTeacherBackfillOnce(
         teacher?: { backfill_status?: string } | null;
       }>("getTeacherStatus", { spreadsheetId });
       if (statusRes.ok && statusRes.data?.teacher?.backfill_status === "verified") {
-        backfilledInProcess.add(spreadsheetId);
+        backfilledInProcess.add(doneKey);
         if (redis) {
           await redis.set(doneKey, "1", { ex: BACKFILL_DONE_TTL_S }).catch(() => {});
         }
@@ -384,11 +389,11 @@ export async function ensureTeacherBackfillOnce(
       teacherEmail,
     });
     if (res.ok) {
-      backfilledInProcess.add(spreadsheetId);
-      requestedInProcess.delete(spreadsheetId);
+      backfilledInProcess.add(doneKey);
+      requestedInProcess.delete(needsKey);
       if (redis) {
         await redis.set(doneKey, "1", { ex: BACKFILL_DONE_TTL_S }).catch(() => {});
-        await redis.del(needsBackfillKey(spreadsheetId)).catch(() => {});
+        await redis.del(needsKey).catch(() => {});
       }
     }
     return { ran: true, ok: res.ok };
