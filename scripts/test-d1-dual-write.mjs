@@ -1975,6 +1975,49 @@ await test('D1_REDIS_PREFIX="" (and unset) preserves exact production key names 
   }
 });
 
+await test("Resumable auto-backfill pauses on budgetMs, saves cursor, releases lock, and completes on next tick", async () => {
+  fresh();
+  const RESUME_SHEET = "SHEET_RESUME_001";
+  seedRawRow("courses", ["C1", "Course 1", "1", "2", "2569", "T"]);
+  for (let i = 1; i <= 10; i++) {
+    seedRawRow("attendance", [
+      `att-res-${i}`, "sess-1", "C1", `6600${i}`, `F${i}`, `L${i}`, "present",
+      "TRUE", "10", "2026-12-01T01:05:00Z", "FALSE", "", `fp-${i}`, "", "",
+      "", "", "FALSE", "FALSE", "", "", "", "gpu", "1.1.1.1", "18.2", "99.5",
+    ]);
+  }
+  const origAuto = process.env.D1_AUTO_BACKFILL_ENABLED;
+  try {
+    process.env.D1_AUTO_BACKFILL_ENABLED = "true";
+    chaosState.delayMs = 40;
+    const p1 = await d1BackfillMod.ensureTeacherBackfillOnce(TOKEN, RESUME_SHEET, "resume@lpru.ac.th", {
+      budgetMs: 140,
+      chunkSize: 2,
+    });
+    assert.equal(p1.ran, true);
+    assert.equal(p1.reason, "partial");
+    assert.equal(p1.ok, false);
+    assert.ok(fakeRedisState.kv.has(`attendance:d1:backfill-cursor:${RESUME_SHEET}`));
+    assert.equal(fakeRedisState.kv.has(`attendance:d1:backfill-lock:${RESUME_SHEET}`), false);
+
+    chaosState.delayMs = 0;
+    const p2 = await d1BackfillMod.ensureTeacherBackfillOnce(TOKEN, RESUME_SHEET, "resume@lpru.ac.th", {
+      budgetMs: 5000,
+      chunkSize: 2,
+    });
+    assert.equal(p2.ran, true);
+    assert.equal(p2.ok, true);
+    assert.equal(fakeRedisState.kv.has(`attendance:d1:backfill-cursor:${RESUME_SHEET}`), false);
+    assert.ok(fakeRedisState.kv.has(`attendance:d1:backfilled:${RESUME_SHEET}`));
+
+    const v = await d1BackfillMod.verifySpreadsheetAgainstD1(TOKEN, RESUME_SHEET, { bypassEnabledFlag: true });
+    assert.equal(v.allMatched, true);
+  } finally {
+    chaosState.delayMs = 0;
+    process.env.D1_AUTO_BACKFILL_ENABLED = origAuto;
+  }
+});
+
 server.close();
 if (sqliteDb) sqliteDb.close();
 

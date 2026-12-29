@@ -31,11 +31,19 @@ const TAB_READ_RANGES: Record<SheetTabName, string> = {
   audit_log: "audit_log!A2:I",
 };
 
-const DEFAULT_CHUNK_SIZE = 100;
-const BACKFILL_TIMEOUT_MS = 8000;
+const DEFAULT_CHUNK_SIZE = 25;
+const BACKFILL_TIMEOUT_MS = 15_000;
 const BACKFILL_LOCK_TTL_S = 300;
+const BACKFILL_CURSOR_TTL_S = 3600;
 const BACKFILL_DONE_TTL_S = 365 * 24 * 60 * 60;
 const RECONCILE_CHUNK_SIZE = 200;
+const MIN_CHUNK_BUDGET_MS = 3000;
+
+export interface BackfillCursor {
+  sourceRev: number;
+  tabIndex: number;
+  rowOffset: number;
+}
 
 export interface TabVerifySummary {
   tab: SheetTabName;
@@ -54,6 +62,8 @@ export interface TabVerifySummary {
 
 export interface BackfillResult {
   ok: boolean;
+  partial?: boolean;
+  nextCursor?: BackfillCursor;
   spreadsheetId: string;
   totalRowsUpserted: number;
   tabs: Record<SheetTabName, TabVerifySummary>;
@@ -153,6 +163,8 @@ export async function backfillSpreadsheetToD1(
     chunkSize?: number;
     bypassEnabledFlag?: boolean;
     reconcile?: boolean;
+    budgetMs?: number;
+    cursor?: BackfillCursor;
   }
 ): Promise<BackfillResult> {
   const chunkSize = Math.max(1, Math.min(200, options?.chunkSize ?? DEFAULT_CHUNK_SIZE));
@@ -160,6 +172,16 @@ export async function backfillSpreadsheetToD1(
     timeoutMs: BACKFILL_TIMEOUT_MS,
     bypassEnabledFlag: options?.bypassEnabledFlag ?? false,
   };
+  const deadline =
+    options?.budgetMs !== undefined && options.budgetMs > 0
+      ? Date.now() + options.budgetMs
+      : undefined;
+  const minReserveMs =
+    options?.budgetMs !== undefined && options.budgetMs > 0
+      ? Math.min(MIN_CHUNK_BUDGET_MS, Math.floor(options.budgetMs * 0.2))
+      : 0;
+  const outOfBudget = () =>
+    deadline !== undefined && deadline - Date.now() <= minReserveMs;
   const setTeacher = async (backfillStatus: string, lastBackfillAt = "") => {
     if (!options?.teacherEmail) return;
     await sendD1Op(
@@ -177,18 +199,39 @@ export async function backfillSpreadsheetToD1(
 
   await setTeacher("running");
   try {
-    const sourceRev = await nextSourceRev(spreadsheetId);
+    const sourceRev = options?.cursor?.sourceRev ?? (await nextSourceRev(spreadsheetId));
+    const startTab = Math.max(0, options?.cursor?.tabIndex ?? 0);
+    const startRow = Math.max(0, options?.cursor?.rowOffset ?? 0);
     const { tabs: allTabs, missing } = await readSheet(accessToken, spreadsheetId);
     let totalRowsUpserted = 0;
 
-    for (const tab of SHEET_TABS) {
+    for (let t = startTab; t < SHEET_TABS.length; t++) {
+      const tab = SHEET_TABS[t];
       const rows = allTabs[tab];
-      for (let i = 0; i < rows.length; i += chunkSize) {
+      const initialOffset = t === startTab ? startRow : 0;
+      for (let i = initialOffset; i < rows.length; i += chunkSize) {
+        if (outOfBudget()) {
+          return {
+            ok: false,
+            partial: true,
+            nextCursor: { sourceRev, tabIndex: t, rowOffset: i },
+            spreadsheetId,
+            totalRowsUpserted,
+            tabs: {} as Record<SheetTabName, TabVerifySummary>,
+          };
+        }
         const chunk = rows.slice(i, i + chunkSize);
+        const chunkOpts: OpOptions =
+          deadline !== undefined
+            ? {
+                ...opOpts,
+                timeoutMs: Math.min(BACKFILL_TIMEOUT_MS, Math.max(2000, deadline - Date.now())),
+              }
+            : opOpts;
         const res = await sendD1Op(
           "backfillChunk",
           { spreadsheetId, tab, rows: chunk, sourceRev },
-          opOpts
+          chunkOpts
         );
         if (!res.ok) {
           throw new Error(`Backfill chunk failed on ${tab}[${i}..${i + chunk.length}]: ${res.error ?? "unknown"}`);
@@ -211,11 +254,23 @@ export async function backfillSpreadsheetToD1(
       }
     }
 
+    if (outOfBudget()) {
+      return {
+        ok: false,
+        partial: true,
+        nextCursor: { sourceRev, tabIndex: SHEET_TABS.length, rowOffset: 0 },
+        spreadsheetId,
+        totalRowsUpserted,
+        tabs: {} as Record<SheetTabName, TabVerifySummary>,
+      };
+    }
+
     const verified = await verifyTabsAgainstD1(spreadsheetId, allTabs, opOpts, true);
     await setTeacher(verified.allMatched ? "verified" : "error", new Date().toISOString());
 
     return {
       ok: verified.allMatched,
+      partial: false,
       spreadsheetId,
       totalRowsUpserted,
       tabs: verified.tabs,
@@ -319,26 +374,63 @@ async function verifyTabsAgainstD1(
 // Keyed by resolved d1Key(...) so changing D1_REDIS_PREFIX isolates state cleanly.
 const backfilledInProcess = new Set<string>();
 const requestedInProcess = new Set<string>();
+const cursorInProcess = new Map<string, BackfillCursor>();
 const needsBackfillKey = (id: string) => d1Key(`needs-backfill:${id}`);
+const cursorBackfillKey = (id: string) => d1Key(`backfill-cursor:${id}`);
+
+function parseCursor(raw: unknown): BackfillCursor | undefined {
+  if (!raw) return undefined;
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!obj || typeof obj !== "object") return undefined;
+  const c = obj as Record<string, unknown>;
+  const sourceRev = Number(c.sourceRev);
+  const tabIndex = Number(c.tabIndex);
+  const rowOffset = Number(c.rowOffset);
+  if (
+    !Number.isFinite(sourceRev) ||
+    sourceRev <= 0 ||
+    !Number.isInteger(tabIndex) ||
+    tabIndex < 0 ||
+    tabIndex > SHEET_TABS.length ||
+    !Number.isInteger(rowOffset) ||
+    rowOffset < 0
+  ) {
+    return undefined;
+  }
+  return { sourceRev, tabIndex, rowOffset };
+}
 
 /** Asks the next scheduler tick to backfill again (e.g. after a duplicate-file merge). */
 export async function requestBackfill(spreadsheetId: string): Promise<void> {
   const needsKey = needsBackfillKey(spreadsheetId);
   const doneKey = d1Key(`backfilled:${spreadsheetId}`);
+  const cursorKey = cursorBackfillKey(spreadsheetId);
   requestedInProcess.add(needsKey);
   backfilledInProcess.delete(doneKey);
+  cursorInProcess.delete(cursorKey);
   await getRedis()?.set(needsKey, "1", { ex: BACKFILL_DONE_TTL_S });
+  await getRedis()?.del(cursorKey).catch(() => {});
 }
 
 /**
  * Opt-in one-time automatic backfill per teacher (0 clicks, 0 files for teachers).
  * Strictly gated by `D1_AUTO_BACKFILL_ENABLED === "true"` AND `isD1Enabled()`.
  * Default is OFF so production rollout never triggers unexpected Sheets API spikes.
+ * When `budgetMs` is set, pauses cooperatively with a Redis cursor so large sheets
+ * resume cleanly on the next cron tick without hitting serverless timeouts.
  */
 export async function ensureTeacherBackfillOnce(
   accessToken: string,
   spreadsheetId: string,
-  teacherEmail: string
+  teacherEmail: string,
+  options?: { budgetMs?: number; chunkSize?: number }
 ): Promise<{ ran: boolean; reason?: string; ok?: boolean }> {
   if (process.env.D1_AUTO_BACKFILL_ENABLED !== "true" || !isD1Enabled()) {
     return { ran: false, reason: "disabled" };
@@ -350,6 +442,7 @@ export async function ensureTeacherBackfillOnce(
     const needsKey = needsBackfillKey(spreadsheetId);
     const doneKey = d1Key(`backfilled:${spreadsheetId}`);
     const lockKey = d1Key(`backfill-lock:${spreadsheetId}`);
+    const cursorKey = cursorBackfillKey(spreadsheetId);
 
     const requested =
       requestedInProcess.has(needsKey) ||
@@ -385,9 +478,34 @@ export async function ensureTeacherBackfillOnce(
       if (!acquired) return { ran: false, reason: "lock_held" };
     }
 
+    const savedCursor =
+      parseCursor(redis ? await redis.get(cursorKey) : undefined) ??
+      cursorInProcess.get(cursorKey);
+
     const res = await backfillSpreadsheetToD1(accessToken, spreadsheetId, {
       teacherEmail,
+      budgetMs: options?.budgetMs,
+      chunkSize: options?.chunkSize,
+      cursor: savedCursor,
     });
+
+    if (res.partial && res.nextCursor) {
+      cursorInProcess.set(cursorKey, res.nextCursor);
+      if (redis) {
+        await redis
+          .set(cursorKey, JSON.stringify(res.nextCursor), { ex: BACKFILL_CURSOR_TTL_S })
+          .catch(() => {});
+        // Release lock on clean cooperative pause so the next cron tick resumes immediately.
+        await redis.del(lockKey).catch(() => {});
+      }
+      return { ran: true, reason: "partial", ok: false };
+    }
+
+    cursorInProcess.delete(cursorKey);
+    if (redis) {
+      await redis.del(cursorKey).catch(() => {});
+    }
+
     if (res.ok) {
       backfilledInProcess.add(doneKey);
       requestedInProcess.delete(needsKey);

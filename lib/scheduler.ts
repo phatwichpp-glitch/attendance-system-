@@ -143,32 +143,58 @@ interface D1Target {
 }
 
 const D1_SYNC_BUDGET_MS = 10_000;
+const D1_AUTO_BACKFILL_BUDGET_MS = 22_000;
 
 // Best-effort teacher registry sync + opt-in one-time backfill (0 clicks for
 // teachers). No-ops when D1_DUAL_WRITE_ENABLED !== "true"; never throws.
 async function syncD1Teachers(targets: D1Target[]): Promise<void> {
   if (!isD1Enabled()) return;
-  const deadline = Date.now() + D1_SYNC_BUDGET_MS;
-  for (const { email, accessToken, spreadsheetId } of targets) {
+  const budgetMs =
+    process.env.D1_AUTO_BACKFILL_ENABLED === "true"
+      ? D1_AUTO_BACKFILL_BUDGET_MS
+      : D1_SYNC_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
+
+  // Register every teacher first (<1s total) so a large backfill never starves others.
+  for (const { email, spreadsheetId } of targets) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        (async () => {
-          await safeD1Mirror(
-            "upsertTeacher",
-            { spreadsheetId, teacherEmail: email },
-            { spreadsheetId, tabName: "teachers", entityKey: spreadsheetId }
-          );
-          await ensureTeacherBackfillOnce(accessToken, spreadsheetId, email);
-        })(),
+        safeD1Mirror(
+          "upsertTeacher",
+          { spreadsheetId, teacherEmail: email },
+          { spreadsheetId, tabName: "teachers", entityKey: spreadsheetId }
+        ),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, remaining);
         }),
       ]);
     } catch (e) {
       console.error(`[scheduler] d1 teacher sync failed for ${maskEmail(email)}`, e);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (process.env.D1_AUTO_BACKFILL_ENABLED !== "true") return;
+
+  for (const { email, accessToken, spreadsheetId } of targets) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 1000) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        ensureTeacherBackfillOnce(accessToken, spreadsheetId, email, {
+          budgetMs: Math.max(1000, remaining - 500),
+        }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, remaining);
+        }),
+      ]);
+    } catch (e) {
+      console.error(`[scheduler] d1 teacher backfill failed for ${maskEmail(email)}`, e);
     } finally {
       clearTimeout(timer);
     }
