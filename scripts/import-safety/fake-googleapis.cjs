@@ -7,7 +7,7 @@
 const state = (globalThis.__fakeSheets ??= {
   tabs: new Map(), // title -> string[][] (row 0 = header row 1)
   writes: [], // { op, tab, range }
-  failNext: null, // { op, tab } -> throw once on the next matching call
+  failNext: null, // { op, tab, error?, skip? } -> throw once on a matching call (after `skip` of them)
 });
 
 const colToIdx = (c) => [...c].reduce((n, ch) => n * 26 + (ch.charCodeAt(0) - 64), 0) - 1;
@@ -26,14 +26,22 @@ function parseRange(range) {
 }
 
 function grid(tab) {
-  if (!state.tabs.has(tab)) throw new Error(`fake sheets: Unable to parse range: ${tab} (no such tab)`);
+  if (!state.tabs.has(tab)) {
+    // Shaped like the real Sheets API error: HTTP 400.
+    throw Object.assign(new Error(`fake sheets: Unable to parse range: ${tab} (no such tab)`), {
+      code: 400,
+      response: { status: 400 },
+    });
+  }
   return state.tabs.get(tab);
 }
 
 function maybeFail(op, tab) {
   if (state.failNext && state.failNext.op === op && state.failNext.tab === tab) {
+    if (state.failNext.skip-- > 0) return;
+    const { error } = state.failNext;
     state.failNext = null;
-    throw new Error(`fake sheets: injected ${op} failure on ${tab}`);
+    throw error ?? new Error(`fake sheets: injected ${op} failure on ${tab}`);
   }
 }
 
@@ -56,6 +64,7 @@ const trimRow = (row) => {
 
 function readRange(range) {
   const { tab, r0, r1, c0, c1 } = parseRange(range);
+  maybeFail("get", tab);
   const g = grid(tab);
   const rows = g.slice(r0, r1 === Infinity ? undefined : r1 + 1).map((row) => trimRow(row.slice(c0, c1 + 1)));
   while (rows.length && rows[rows.length - 1].length === 0) rows.pop();

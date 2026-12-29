@@ -1,0 +1,35 @@
+name = "attendance-d1-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+# Production D1 binding — replace database_id in Phase 3 after `wrangler d1 create attendance-backup-db`
+# Secrets (set via `wrangler secret put`, NEVER committed here):
+#   - D1_PROXY_SECRET
+#   - D1_ADMIN_SECRET (different value; /v1/admin/summary answers 503 without it)
+#   Both must be at least 32 characters.
+[[d1_databases]]
+binding = "DB"
+database_name = "attendance-backup-db"
+database_id = "4a7e0261-1a15-4579-aaf7-c11adf7849e6"
+migrations_dir = "migrations"
+
+[env.staging]
+name = "attendance-d1-proxy-staging"
+
+[env.staging.observability]
+enabled = true
+
+[env.staging.observability.traces]
+enabled = true
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "attendance-backup-db-staging"
+database_id = "e0e8c036-b008-419a-8c96-4b3c243b3ff7"
+migrations_dir = "migrations"

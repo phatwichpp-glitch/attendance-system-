@@ -1,0 +1,12 @@
+{
+  "name": "attendance-d1-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "types": "wrangler types",
+    "migrate:local": "wrangler d1 migrations apply attendance-backup-db --local",
+    "migrate:staging:local": "wrangler d1 migrations apply attendance-backup-db-staging --env staging --local"
+  }
+}

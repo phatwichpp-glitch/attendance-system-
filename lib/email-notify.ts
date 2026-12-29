@@ -16,9 +16,16 @@ const FROM_ADDRESS = "onboarding@resend.dev";
 
 import { Resend } from "resend";
 
-export async function sendEmail(apiKey: string, to: string, subject: string, html: string): Promise<void> {
+export async function sendEmail(
+  apiKey: string,
+  to: string,
+  subject: string,
+  html: string,
+  signal?: AbortSignal
+): Promise<void> {
   const resend = new Resend(apiKey);
-  const { error } = await resend.emails.send({ from: FROM_ADDRESS, to, subject, html });
+  // The SDK spreads request options into fetch(), so `signal` aborts the call.
+  const { error } = await resend.emails.send({ from: FROM_ADDRESS, to, subject, html }, signal && ({ signal } as object));
   if (error) {
     throw new Error(`Resend send failed: ${error.message}`);
   }
