@@ -10,6 +10,7 @@
     "test:import-safety": "node scripts/import-safety/run.mjs",
     "test:device-lock": "node scripts/device-lock/run.mjs",
     "test:session-poll": "node scripts/session-poll/run.mjs",
+    "test:calendar-grid": "node scripts/calendar-grid/run.mjs",
     "test:d1": "node scripts/test-d1-dual-write.mjs"
   },
   "dependencies": {

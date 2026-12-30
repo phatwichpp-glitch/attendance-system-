@@ -5,21 +5,29 @@ import { SemesterConfig } from "@/types";
 import { semesterEndFromWeeks } from "@/lib/week-utils";
 import { todayLocalISO } from "@/lib/local-date";
 import { IconChevronDown } from "@/components/icons";
-import { THAI_MONTHS, THAI_DOW, getMonthCells } from "@/lib/calendar-grid";
+import {
+  THAI_MONTHS,
+  THAI_DOW,
+  getMonthCells,
+  findBlackoutForDate,
+  getCoursesCalendarCellState,
+} from "@/lib/calendar-grid";
+import { useAcademicBlackouts } from "@/lib/hooks/useAcademicBlackouts";
 
 interface Holiday { date: string; name: string; type: string; }
 
 // Google Calendar-style mini month widget — replaces the old flat list of every
 // holiday in the current year (which, once /api/holidays started returning a
 // whole year instead of a rolling 7-day window for the Summary grid's sake,
-// rendered dozens of full-width banners on this page). Also overlays which days
-// have a class scheduled, so a teacher can see at a glance which upcoming
-// teaching days fall on a public holiday (and would be skipped by auto-open).
+// rendered dozens of full-width banners on this page). Overlays teaching days,
+// public holidays, and admin-defined academic_calendar blackouts so a teacher
+// can see at a glance which upcoming teaching days will be skipped by auto-open.
 export default function CoursesCalendar() {
   const today = new Date();
   const [cursor, setCursor] = useState({ year: today.getFullYear(), month: today.getMonth() }); // month: 0-11
   const [holidays, setHolidays] = useState<Holiday[]>([]);
   const [configs, setConfigs] = useState<SemesterConfig[]>([]);
+  const { blackouts } = useAcademicBlackouts();
 
   useEffect(() => {
     // Fetch a year on each side too — the visible 6-week grid can bleed into an
@@ -101,41 +109,43 @@ export default function CoursesCalendar() {
             <div key={d} className="text-center text-[10px] font-medium text-gray-400 py-1">{d}</div>
           ))}
           {cells.map(({ iso, day, inMonth }) => {
-            const holidayName = holidayMap.get(iso);
             const dow = new Date(`${iso}T00:00:00Z`).getUTCDay();
-            const teaching = inMonth && isTeachingDay(iso, dow);
-            const isHoliday = !!holidayName;
-            const isToday = iso === todayIso;
-
-            let bg = "transparent";
-            let color = inMonth ? "#374151" : "#d1d5db";
-            if (inMonth && isHoliday) { bg = "#FEF9EC"; color = "#854F0B"; }
-            else if (inMonth && teaching) { bg = "#E6F1FB"; color = "#185FA5"; }
-
-            const title = [
-              holidayName ? `🎌 ${holidayName}` : null,
-              teaching ? "มีคาบเรียนตามตาราง" : null,
-            ].filter(Boolean).join(" · ") || undefined;
+            const cell = getCoursesCalendarCellState({
+              iso,
+              inMonth,
+              todayIso,
+              teaching: isTeachingDay(iso, dow),
+              holidayName: holidayMap.get(iso),
+              blackout: findBlackoutForDate(iso, blackouts ?? []),
+            });
 
             return (
               <div
                 key={iso}
-                title={title}
+                title={cell.title}
                 className="aspect-square flex flex-col items-center justify-center rounded-lg text-[12px] relative"
                 style={{
-                  backgroundColor: bg,
-                  color,
-                  fontWeight: isToday ? 700 : 500,
-                  border: isToday ? "1.5px solid #185FA5" : "1px solid transparent",
+                  backgroundColor: cell.bg,
+                  color: cell.color,
+                  fontWeight: cell.isToday ? 700 : 500,
+                  border: cell.isToday ? "1.5px solid #185FA5" : "1px solid transparent",
                 }}
               >
                 {day}
-                {inMonth && teaching && isHoliday && (
+                {cell.dots.length > 0 && (
                   <span
-                    className="absolute rounded-full"
-                    style={{ bottom: 3, width: 4, height: 4, backgroundColor: "#185FA5" }}
+                    className="absolute flex items-center gap-0.5"
+                    style={{ bottom: 3 }}
                     aria-hidden
-                  />
+                  >
+                    {cell.dots.map((dotColor) => (
+                      <span
+                        key={dotColor}
+                        className="rounded-full"
+                        style={{ width: 4, height: 4, backgroundColor: dotColor }}
+                      />
+                    ))}
+                  </span>
                 )}
               </div>
             );
@@ -143,8 +153,8 @@ export default function CoursesCalendar() {
         </div>
       </Link>
 
-      <div className="flex items-center justify-between gap-2 mt-3">
-        <div className="flex items-center gap-4 text-[11px]" style={{ color: "#5F5E5A" }}>
+      <div className="mt-3 space-y-2">
+        <div className="flex items-center gap-x-3 gap-y-1.5 text-[11px] flex-wrap" style={{ color: "#5F5E5A" }}>
           <span className="flex items-center gap-1.5">
             <span className="inline-block rounded" style={{ width: 10, height: 10, backgroundColor: "#E6F1FB" }} />
             มีคาบเรียน
@@ -153,10 +163,16 @@ export default function CoursesCalendar() {
             <span className="inline-block rounded" style={{ width: 10, height: 10, backgroundColor: "#FEF9EC", border: "1px solid #EF9F27" }} />
             วันหยุดราชการ
           </span>
+          <span className="flex items-center gap-1.5">
+            <span className="inline-block rounded" style={{ width: 10, height: 10, backgroundColor: "#FCEBEB", border: "1px solid #A32D2D" }} />
+            ไม่เปิดอัตโนมัติ
+          </span>
         </div>
-        <Link href="/admin/calendar" className="text-[11px] font-medium shrink-0" style={{ color: "#185FA5" }}>
-          ดูปฏิทินแบบเต็ม →
-        </Link>
+        <div className="flex justify-end">
+          <Link href="/admin/calendar" className="text-[11px] font-medium shrink-0" style={{ color: "#185FA5" }}>
+            ดูปฏิทินแบบเต็ม →
+          </Link>
+        </div>
       </div>
     </div>
   );

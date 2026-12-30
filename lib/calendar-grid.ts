@@ -15,6 +15,76 @@ export interface MonthCell {
   inMonth: boolean;
 }
 
+export interface BlackoutRange {
+  start_date: string;
+  end_date: string;
+  label: string;
+}
+
+export interface CoursesCalendarCellState {
+  bg: string;
+  color: string;
+  isToday: boolean;
+  blackout?: BlackoutRange;
+  holidayName?: string;
+  teaching: boolean;
+  dots: string[];
+  title?: string;
+}
+
+export function findBlackoutForDate<T extends BlackoutRange>(
+  iso: string,
+  blackouts: readonly T[]
+): T | undefined {
+  return blackouts.find((b) => iso >= b.start_date && iso <= b.end_date);
+}
+
+/** Resolves visual state for a single cell in CoursesCalendar (priority: blackout > holiday > teaching). */
+export function getCoursesCalendarCellState(params: {
+  iso: string;
+  inMonth: boolean;
+  todayIso: string;
+  teaching: boolean;
+  holidayName?: string;
+  blackout?: BlackoutRange;
+}): CoursesCalendarCellState {
+  const { iso, inMonth, todayIso } = params;
+  const teaching = inMonth && params.teaching;
+  const holidayName = inMonth ? params.holidayName : undefined;
+  const blackout = inMonth ? params.blackout : undefined;
+  const isToday = inMonth && iso === todayIso;
+
+  let bg = "transparent";
+  let color = inMonth ? "#374151" : "#d1d5db";
+  if (blackout) {
+    bg = "#FCEBEB";
+    color = "#A32D2D";
+  } else if (holidayName) {
+    bg = "#FEF9EC";
+    color = "#854F0B";
+  } else if (teaching) {
+    bg = "#E6F1FB";
+    color = "#185FA5";
+  }
+
+  // Secondary dots indicate overlaid signals beneath the primary fill:
+  // blue = scheduled teaching day under a blackout/holiday; amber = public holiday under a blackout.
+  const dots: string[] = [];
+  if (teaching && (blackout || holidayName)) dots.push("#185FA5");
+  if (blackout && holidayName) dots.push("#854F0B");
+
+  const title =
+    [
+      blackout ? `🚫 ${blackout.label}` : null,
+      holidayName ? `🎌 ${holidayName}` : null,
+      teaching ? "มีคาบเรียนตามตาราง" : null,
+    ]
+      .filter(Boolean)
+      .join(" · ") || undefined;
+
+  return { bg, color, isToday, blackout, holidayName, teaching, dots, title };
+}
+
 function pad(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
 }

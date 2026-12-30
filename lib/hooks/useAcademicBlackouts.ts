@@ -12,17 +12,30 @@ export function useAcademicBlackouts() {
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const res = await fetch("/api/sheets/academic-calendar");
-      const d = await res.json();
-      setBlackouts(d.blackouts ?? []);
-    } catch {
-      setLoadError("โหลดข้อมูลไม่สำเร็จ");
-    }
+  useEffect(() => {
+    let cancelled = false;
+    const fetchBlackouts = () => {
+      fetch("/api/sheets/academic-calendar", { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : Promise.reject(new Error("load_failed"))))
+        .then((d) => {
+          if (cancelled) return;
+          setBlackouts(d.blackouts ?? []);
+          setLoadError("");
+        })
+        .catch(() => {
+          if (!cancelled) setLoadError("โหลดข้อมูลไม่สำเร็จ");
+        });
+    };
+    fetchBlackouts();
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) fetchBlackouts();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("pageshow", onPageShow);
+    };
   }, []);
-
-  useEffect(() => { load(); }, [load]);
 
   const addBlackout = useCallback(
     async (input: { start_date: string; end_date: string; label: string }): Promise<{ ok: true } | { ok: false; error: string }> => {

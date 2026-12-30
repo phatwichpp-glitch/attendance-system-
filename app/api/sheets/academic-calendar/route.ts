@@ -10,7 +10,7 @@ export async function GET() {
   try {
     const spreadsheetId = await initializeSpreadsheet(session.access_token);
     const blackouts = await getAcademicBlackouts(session.access_token, spreadsheetId);
-    return NextResponse.json({ blackouts });
+    return NextResponse.json({ blackouts }, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
     console.error("[academic-calendar GET]", err);
     return NextResponse.json({ error: "Failed to fetch calendar" }, { status: 500 });
